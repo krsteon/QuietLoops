@@ -132,6 +132,7 @@ def _loop_candidate(
         reuse_penalty=req.reuse_strength,
         base_weights=w0,
         limit=_leg_limit(req),
+        prune=True,
     )
     if r is not None:
         r.extra["vias"] = [[float(rg.lat[v]), float(rg.lon[v])] for v in (v1, v2)]
@@ -165,6 +166,7 @@ def _single_via_candidate(
         reuse_penalty=req.reuse_strength,
         base_weights=w0,
         limit=_leg_limit(req),
+        prune=True,
     )
     if r is not None:
         r.extra["vias"] = [[float(rg.lat[via]), float(rg.lon[via])]]
@@ -297,12 +299,13 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
 
     # short loops snap onto few quiet intersections, so the rescaling above can stall;
     # refine with lollipops through the k nearest quiet intersections over a finer radius
-    # sweep until enough candidates sit inside +-10 % (time-boxed, 2 Dijkstras each)
+    # sweep until enough candidates sit inside +-10 % (2 Dijkstras each; the time caps
+    # are safety limits only, so results do not depend on machine load)
     t_start = time.time()
     if req.mode != "out_and_back":
         tried_vias: set[int] = set()
         for scale in (0.85, 1.15, 0.7, 1.3, 0.55, 1.45):
-            if in_window() >= req.n or time.time() - t_start > 5.0:
+            if in_window() >= req.n or time.time() - t_start > 12.0:
                 break
             for bearing in _bearings(req, step):
                 xm, ym = rg.offset_point(bearing, scale * (target_m / 2.0) / detour)
@@ -321,7 +324,13 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
         chain = [rg.home, *must_nodes, *nodes, rg.home]
         chain = [n for i, n in enumerate(chain) if i == 0 or n != chain[i - 1]]
         r = route_nodes(
-            rg, chain, prefs, reuse_penalty=reuse, base_weights=w0, limit=_leg_limit(req)
+            rg,
+            chain,
+            prefs,
+            reuse_penalty=reuse,
+            base_weights=w0,
+            limit=_leg_limit(req),
+            prune=True,
         )
         if r is not None:
             r.extra["vias"] = [[float(rg.lat[v]), float(rg.lon[v])] for v in nodes]
@@ -337,7 +346,7 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
         log.debug("stretch pass: %d candidates so far, %d short", len(snapshot), len(short))
         seen_pairs: set[tuple] = set()
         for _s, _reasons, route, meta in short[:8]:
-            if in_window() >= req.n or time.time() - t_start > 8.0:
+            if in_window() >= req.n or time.time() - t_start > 15.0:
                 break
             nodes = route.extra.get("via_nodes") or []
             if not nodes:
@@ -366,7 +375,7 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
         ]
         longish.sort(key=lambda c: c[2].distance_m)
         for _s, _reasons, route, meta in longish[:6]:
-            if in_window() >= req.n or time.time() - t_start > 8.0:
+            if in_window() >= req.n or time.time() - t_start > 15.0:
                 break
             consider(
                 chain_route(route.extra["via_nodes"], 1.6),

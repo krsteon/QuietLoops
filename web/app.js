@@ -408,9 +408,11 @@
     const eid = p.eid;
     const status = state.userPrefs.banned.includes(eid) ? "banned by you" : state.userPrefs.preferred.includes(eid) ? "preferred by you" : "";
     const html = `<b>${p.name || p.ref || "unnamed " + p.class}</b><br>LTS ${p.lts} · ${p.class} · ${Math.round(p.maxspeed)} mph · ${p.length_mi} mi${p.banned ? '<br><span style="color:#c62828;font-weight:600">banned by default rules</span>' : ""}${status ? "<br><i>" + status + "</i>" : ""}
+      <div class="popup-actions"><button data-a="via" class="add-via">+ Via-point here</button></div>
       <div class="popup-actions"><button data-a="ban">Ban</button><button data-a="prefer">Prefer</button><button data-a="clear">Clear</button></div>`;
     const popup = new maplibregl.Popup({ closeButton: true, maxWidth: "260px" }).setLngLat(e.lngLat).setHTML(html).addTo(map);
-    popup.getElement().querySelectorAll("button").forEach((b) => b.addEventListener("click", async () => {
+    popup.getElement().querySelectorAll("button[data-a]").forEach((b) => b.addEventListener("click", async () => {
+      if (b.dataset.a === "via") { popup.remove(); addVia(e.lngLat.lat, e.lngLat.lng); return; }
       try {
         state.userPrefs = await (await api("/prefs/toggle", { eid, action: b.dataset.a })).json();
         renderPrefsSummary(); drawUserPrefs(); popup.remove();

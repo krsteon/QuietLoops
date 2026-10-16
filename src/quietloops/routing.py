@@ -53,9 +53,7 @@ class Route:
             "unpaved_miles": round(self.unpaved_miles, 2),
             "crossings": self.crossings,
             "repeated_fraction": round(self.repeated_fraction, 3),
-            "turn_count": len(
-                [t for t in self.turns if t["type"] not in ("start", "finish", "straight")]
-            ),
+            "turn_count": len([t for t in self.turns if t["type"] in ("left", "right", "u-turn")]),
             "turns": self.turns,
             "geometry": self.geometry,
             "profile": self.profile,
@@ -76,6 +74,7 @@ def route_nodes(
     base_weights: np.ndarray | None = None,
     avoid_edges: list[int] | None = None,
     limit: float = float("inf"),
+    prune: bool = False,
 ) -> Route | None:
     """Route through an ordered list of node indices. reuse_penalty > 1 discourages
     later legs from re-using edges of earlier legs (loops instead of out-and-backs)."""
@@ -103,9 +102,25 @@ def route_nodes(
                 reuse[e] = reuse_penalty
                 if rg.reverse[e] >= 0:
                     reuse[rg.reverse[e]] = reuse_penalty
+    if prune:
+        all_edges = prune_spurs(rg, all_edges, protect=set(nodes[1:-1]))
     route = build_route(rg, all_edges, prefs, start_node=nodes[0])
     route.legs = legs
     return route
+
+
+def prune_spurs(rg: RoutingGraph, edges: list[int], protect: set[int] | None = None) -> list[int]:
+    """Remove out-and-back stubs (an edge immediately followed by its reverse), which appear
+    when a via-point snaps onto a dead end or a side street; the loop stays connected.
+    Stubs that reach a protected node (a must-visit point) are kept."""
+    protect = protect or set()
+    out: list[int] = []
+    for e in edges:
+        if out and rg.reverse[out[-1]] == e and int(rg.ev[out[-1]]) not in protect:
+            out.pop()
+        else:
+            out.append(e)
+    return out
 
 
 def route_points(
@@ -224,7 +239,7 @@ def _geometry_and_profile(rg: RoutingGraph, edges: list[int]) -> tuple[list, lis
 
 
 def _turn_type(delta: float) -> str:
-    if abs(delta) < 25:
+    if abs(delta) < 35:
         return "straight"
     if abs(delta) > 150:
         return "u-turn"

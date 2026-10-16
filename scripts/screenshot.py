@@ -61,9 +61,7 @@ def start_server(port: int) -> subprocess.Popen:
 
 
 def wait_map(page: Page) -> None:
-    page.wait_for_function(
-        "window.quietloops && window.quietloops.map.loaded()", timeout=60_000
-    )
+    page.wait_for_function("window.quietloops && window.quietloops.map.loaded()", timeout=60_000)
     page.wait_for_function(
         "window.quietloops.map.getSource('stress')"
         " && window.quietloops.map.isSourceLoaded('stress')",
@@ -127,6 +125,11 @@ def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
     clicks = [(0.62, 0.30), (0.40, 0.25)] if label == "desktop" else [(0.65, 0.25), (0.35, 0.20)]
     for fx, fy in clicks:
         page.mouse.click(mapbox["x"] + w * fx, mapbox["y"] + h * fy)
+        page.wait_for_timeout(600)
+        # a click that lands on a road opens the road popup; take its "via-point" action
+        add_via = page.locator(".maplibregl-popup button.add-via")
+        if add_via.count():
+            add_via.first.click()
         page.wait_for_timeout(1500)
     page.wait_for_function("window.quietloops.state.vias.length >= 2", timeout=10_000)
     page.wait_for_function(
