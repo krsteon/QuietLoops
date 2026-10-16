@@ -36,3 +36,31 @@ Judgment calls made during the unattended build, newest at the bottom.
     without bicycle access, steps) on the GeoDataFrame first, builds the graph with
     `simplify=False`, then runs osmnx `simplify_graph(edge_attrs_differ=...)` once. 10-mile
     radius: ~46k nodes, ~121k directed edges, build ~130 s.
+11. **Routing core = scipy.sparse.csgraph Dijkstra on arrays**, not networkx: a 10-mile loop
+    search (100-200 routes) takes 3-8 s on the 46k-node graph. Parallel edges between the
+    same node pair keep only the cheapest so COO->CSR never sums weights. A per-leg cost
+    cap of 15x the target distance (penalized meters) bounds runaway searches; a tighter cap
+    broke legs up Main Street (LTS 4 x6, uphill) that legitimately cost ~15x their length.
+12. **Loop shapes.** Triangles (two vias on an arc, half-angles 30/45/60 deg) alone left
+    holes in achievable distances near home (nothing between 3.9 and 5.8 mi for a 5-mile
+    request), so the generator also tries "lollipops" (one via, re-use penalty forces a
+    different way back), refines through the 3 nearest quiet intersections over a radius
+    sweep, and "stretches" short loops with a second via offset by the missing distance.
+    All passes are time-boxed and stop once N distinct candidates sit inside +-10 %.
+13. **Via-points snap to quiet intersections**: nodes with >= 3 incident LTS<=2, non-banned
+    edges (per the brief's hint about dead ends and LTS 4 roads).
+14. **Repeated-road fraction** = length of edges already ridden (either direction) / total.
+    A perfect out-and-back therefore scores 0.5, not 1.0; the test expects > 0.4.
+15. **User road preferences are keyed by undirected edge id** (`min(u)-max(v)` of OSM node
+    ids), stored in `config/user_prefs.json` as `{"banned": [...], "preferred": [...]}`;
+    user bans x1000 like default bans, preferred x0.6. Both directions of a road share an id.
+16. **Crossings** = route nodes shared with a trunk/primary way while the route itself is not
+    on a major road at that node. Over-counts T-junctions; noted in PROGRESS.md.
+17. **Stress layer served as one GeoJSON** (~24 MB after 1.5 m simplification) rather than
+    vector tiles, to keep "no build step". MapLibre GL renders it on the GPU; phone first
+    load is slow but works. Vector tiles are the first item in PROGRESS.md next steps.
+18. **Frontend = MapLibre GL JS 4.7 from unpkg + OSM raster tiles**, single `index.html` +
+    `app.js`, no bundler. Bans are drawn as a wide translucent red line under a dashed dark
+    red line (MapLibre has no line hatch pattern) to read as "hatched red".
+19. **Elevation max grade** uses sub-segments >= 40 m and caps at 25 %; 3DEP nearest-cell
+    sampling on 20 m segments produced spurious 18 % grades near home.

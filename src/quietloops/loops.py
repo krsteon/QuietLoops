@@ -9,7 +9,9 @@ correction pass rescales the arc when a candidate's length misses the target.
 
 from __future__ import annotations
 
+import logging
 import math
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -17,6 +19,8 @@ import numpy as np
 from .config import MILE_M
 from .graph import Prefs, RoutingGraph
 from .routing import Route, build_route, route_nodes
+
+log = logging.getLogger(__name__)
 
 COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 
@@ -62,9 +66,11 @@ def score(route: Route, req: LoopRequest) -> tuple[float, list[str]]:
     d_mi = route.distance_mi
     target = req.distance_mi
     reasons: list[str] = []
-    err = abs(d_mi - target) / target
-    s_dist = 10.0 * err
-    reasons.append(f"distance {d_mi:.1f} mi vs target {target:.0f} ({err * 100:+.0f}%)")
+    signed = (d_mi - target) / target
+    err = abs(signed)
+    # free inside +-5 %, then quadratic-ish: 10 % off = 2.5, 20 % off = 10
+    s_dist = 25.0 * max(err - 0.05, 0.0) * (1.0 + 2.0 * err)
+    reasons.append(f"distance {d_mi:.1f} mi vs target {target:.0f} ({signed * 100:+.0f}%)")
     m = route.miles_by_lts
     stress_mi = m.get(3, 0.0) * 1.5 + m.get(4, 0.0) * 4.0
     s_stress = 3.0 * stress_mi / max(d_mi, 0.1)
@@ -90,6 +96,13 @@ def score(route: Route, req: LoopRequest) -> tuple[float, list[str]]:
     return total, reasons
 
 
+def _leg_limit(req: LoopRequest) -> float:
+    """Dijkstra cut-off in penalized meters. Loose on purpose: a leg up Main Street
+    (LTS 4, x6, uphill) legitimately costs ~15x its length; the cap only bounds runaway
+    searches on the far side of the graph."""
+    return req.distance_mi * MILE_M * 15.0
+
+
 def jaccard(a: set[str], b: set[str]) -> float:
     if not a and not b:
         return 1.0
@@ -112,9 +125,50 @@ def _loop_candidate(
     chain = [n for i, n in enumerate(chain) if i == 0 or n != chain[i - 1]]
     if len(chain) < 3:
         return None
-    r = route_nodes(rg, chain, prefs, reuse_penalty=req.reuse_strength, base_weights=w0)
+    r = route_nodes(
+        rg,
+        chain,
+        prefs,
+        reuse_penalty=req.reuse_strength,
+        base_weights=w0,
+        limit=_leg_limit(req),
+    )
     if r is not None:
         r.extra["vias"] = [[float(rg.lat[v]), float(rg.lon[v])] for v in (v1, v2)]
+        r.extra["via_nodes"] = [v1, v2]
+    return r
+
+
+def _single_via_candidate(
+    rg: RoutingGraph,
+    req: LoopRequest,
+    prefs: Prefs,
+    w0: np.ndarray,
+    bearing: float,
+    radius_m: float,
+    must_nodes: list[int],
+    via: int | None = None,
+) -> Route | None:
+    """home -> one via -> home with the re-use penalty forcing a different way back.
+
+    One moving point gives much finer distance control than a triangle, which matters
+    for short loops where quiet intersections near home are sparse."""
+    via = rg.snap_good(*rg.offset_point(bearing, radius_m)) if via is None else via
+    chain = [rg.home, *must_nodes, via, rg.home]
+    chain = [n for i, n in enumerate(chain) if i == 0 or n != chain[i - 1]]
+    if len(chain) < 3:
+        return None
+    r = route_nodes(
+        rg,
+        chain,
+        prefs,
+        reuse_penalty=req.reuse_strength,
+        base_weights=w0,
+        limit=_leg_limit(req),
+    )
+    if r is not None:
+        r.extra["vias"] = [[float(rg.lat[via]), float(rg.lon[via])]]
+        r.extra["via_nodes"] = [via]
     return r
 
 
@@ -132,7 +186,7 @@ def _out_and_back_candidate(
     chain = [n for i, n in enumerate(chain) if i == 0 or n != chain[i - 1]]
     if len(chain) < 2:
         return None
-    out = route_nodes(rg, chain, prefs, base_weights=w0)
+    out = route_nodes(rg, chain, prefs, base_weights=w0, limit=_leg_limit(req))
     if out is None:
         return None
     back: list[int] = []
@@ -143,7 +197,7 @@ def _out_and_back_candidate(
             break
         back.append(rev)
     if back is None:
-        home_leg = route_nodes(rg, [far, rg.home], prefs, base_weights=w0)
+        home_leg = route_nodes(rg, [far, rg.home], prefs, base_weights=w0, limit=_leg_limit(req))
         if home_leg is None:
             return None
         back = home_leg.edges
@@ -172,39 +226,156 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
     def consider(route: Route | None, meta: dict) -> Route | None:
         if route is None or route.distance_m <= 0:
             return None
+        if route.distance_m > 2.5 * target_m:  # via snapped into a far pocket; useless
+            return None
         s, reasons = score(route, req)
         candidates.append((s, reasons, route, meta))
         return route
 
+    def search(make, radius: float, meta: dict, passes: int = 3) -> None:
+        """Route once, then rescale the arc up to `passes` times while the length is off.
+
+        Via-points snap to quiet intersections, so a small radius change can land on the
+        same nodes; when that happens the step is pushed harder in the needed direction.
+        """
+        tried: set[tuple] = set()
+        r = consider(make(radius), dict(meta))
+        if r is not None:
+            tried.add(tuple(map(tuple, r.extra.get("vias", []))))
+        nudge = 1.0
+        for i in range(passes):
+            if r is None or abs(r.distance_m - target_m) / target_m <= 0.06:
+                return
+            # road distance does not scale linearly with the arc; damp the correction
+            factor = (target_m / r.distance_m) ** 0.8
+            factor = factor * nudge if factor < 1 else factor / nudge
+            radius = radius * factor
+            r2 = make(radius)
+            key = tuple(map(tuple, r2.extra.get("vias", []))) if r2 is not None else None
+            if key is not None and key in tried:
+                nudge *= 0.8  # same snapped vias: push further next time
+                r2 = None
+            if key is not None:
+                tried.add(key)
+            r = consider(r2, {**meta, "corrected": i + 1}) if r2 is not None else r
+
     for bearing in _bearings(req, step):
         if req.mode == "out_and_back":
-            radius = (target_m / 2.0) / detour
-            r = consider(
-                _out_and_back_candidate(rg, req, prefs, w0, bearing, radius, must_nodes),
+            search(
+                lambda rad, b=bearing: _out_and_back_candidate(
+                    rg, req, prefs, w0, b, rad, must_nodes
+                ),
+                (target_m / 2.0) / detour,
                 {"bearing": bearing},
             )
-            if r is not None and abs(r.distance_m - target_m) / target_m > 0.08:
-                radius2 = radius * target_m / r.distance_m
-                consider(
-                    _out_and_back_candidate(rg, req, prefs, w0, bearing, radius2, must_nodes),
-                    {"bearing": bearing, "corrected": True},
-                )
             continue
-        for half in (30.0, 45.0):
+        # lollipop: one via at half the target (straight line, detour-corrected)
+        search(
+            lambda rad, b=bearing: _single_via_candidate(rg, req, prefs, w0, b, rad, must_nodes),
+            (target_m / 2.0) / detour,
+            {"bearing": bearing, "shape": "lollipop"},
+        )
+        for half in (30.0, 45.0, 60.0):
             # perimeter of the isoceles triangle = 2r + 2r*sin(half) -> solve for r
             radius = target_m / (detour * (2.0 + 2.0 * math.sin(math.radians(half))))
-            r = consider(
-                _loop_candidate(rg, req, prefs, w0, bearing, half, radius, must_nodes),
+            search(
+                lambda rad, b=bearing, h=half: _loop_candidate(
+                    rg, req, prefs, w0, b, h, rad, must_nodes
+                ),
+                radius,
                 {"bearing": bearing, "half": half},
             )
-            if r is not None and abs(r.distance_m - target_m) / target_m > 0.08:
-                radius2 = radius * target_m / r.distance_m
-                consider(
-                    _loop_candidate(rg, req, prefs, w0, bearing, half, radius2, must_nodes),
-                    {"bearing": bearing, "half": half, "corrected": True},
-                )
 
-    candidates.sort(key=lambda c: c[0])
+    def in_window() -> int:
+        """Distinct candidates (by edge set) inside +-10 % of the target."""
+        keys = {
+            frozenset(c[2].extra.get("eids", []))
+            for c in candidates
+            if abs(c[2].distance_m - target_m) / target_m <= 0.10
+        }
+        return len(keys)
+
+    # short loops snap onto few quiet intersections, so the rescaling above can stall;
+    # refine with lollipops through the k nearest quiet intersections over a finer radius
+    # sweep until enough candidates sit inside +-10 % (time-boxed, 2 Dijkstras each)
+    t_start = time.time()
+    if req.mode != "out_and_back":
+        tried_vias: set[int] = set()
+        for scale in (0.85, 1.15, 0.7, 1.3, 0.55, 1.45):
+            if in_window() >= req.n or time.time() - t_start > 5.0:
+                break
+            for bearing in _bearings(req, step):
+                xm, ym = rg.offset_point(bearing, scale * (target_m / 2.0) / detour)
+                for via in rg.snap_good_k(xm, ym, 3):
+                    if via in tried_vias:
+                        continue
+                    tried_vias.add(via)
+                    consider(
+                        _single_via_candidate(
+                            rg, req, prefs, w0, bearing, 0.0, must_nodes, via=via
+                        ),
+                        {"bearing": bearing, "shape": "lollipop", "scale": scale},
+                    )
+
+    def chain_route(nodes: list[int], reuse: float) -> Route | None:
+        chain = [rg.home, *must_nodes, *nodes, rg.home]
+        chain = [n for i, n in enumerate(chain) if i == 0 or n != chain[i - 1]]
+        r = route_nodes(
+            rg, chain, prefs, reuse_penalty=reuse, base_weights=w0, limit=_leg_limit(req)
+        )
+        if r is not None:
+            r.extra["vias"] = [[float(rg.lat[v]), float(rg.lon[v])] for v in nodes]
+            r.extra["via_nodes"] = list(nodes)
+        return r
+
+    # stretch pass: loops that came out short get a second via offset from their far
+    # point by the missing distance; slightly long lollipops get a softer re-use penalty
+    if req.mode != "out_and_back" and in_window() < req.n:
+        snapshot = list(candidates)
+        short = [c for c in snapshot if 0.6 * target_m <= c[2].distance_m < 0.92 * target_m]
+        short.sort(key=lambda c: -c[2].distance_m)
+        log.debug("stretch pass: %d candidates so far, %d short", len(snapshot), len(short))
+        seen_pairs: set[tuple] = set()
+        for _s, _reasons, route, meta in short[:8]:
+            if in_window() >= req.n or time.time() - t_start > 8.0:
+                break
+            nodes = route.extra.get("via_nodes") or []
+            if not nodes:
+                continue
+            far = nodes[-1]
+            off = (target_m - route.distance_m) / 2.0 / detour
+            for ang in (0.0, 90.0, -90.0, 45.0, -45.0, 180.0):
+                b = math.radians(meta["bearing"] + ang)
+                via2 = rg.snap_good(rg.xm[far] + off * math.sin(b), rg.ym[far] + off * math.cos(b))
+                for pair in ((far, via2), (via2, far)):
+                    if via2 == far or pair in seen_pairs:
+                        continue
+                    seen_pairs.add(pair)
+                    r2 = consider(
+                        chain_route(list(pair), req.reuse_strength),
+                        {"bearing": meta["bearing"], "shape": "stretched"},
+                    )
+                    log.debug(
+                        "stretch %s -> %s", pair, None if r2 is None else round(r2.distance_mi, 2)
+                    )
+        longish = [
+            c
+            for c in snapshot
+            if 1.05 * target_m < c[2].distance_m <= 1.35 * target_m
+            and len(c[2].extra.get("via_nodes") or []) == 1
+        ]
+        longish.sort(key=lambda c: c[2].distance_m)
+        for _s, _reasons, route, meta in longish[:6]:
+            if in_window() >= req.n or time.time() - t_start > 8.0:
+                break
+            consider(
+                chain_route(route.extra["via_nodes"], 1.6),
+                {"bearing": meta["bearing"], "shape": "lollipop-soft"},
+            )
+
+    log.debug("%d candidates considered, %d inside +-10%%", len(candidates), in_window())
+    # rank: candidates inside +-10 % of the target first, then by score
+    candidates.sort(key=lambda c: (abs(c[2].distance_m - target_m) / target_m > 0.10, c[0]))
     chosen: list[tuple[float, list[str], Route, dict]] = []
     for cand in candidates:
         eids = set(cand[2].extra.get("eids", []))
@@ -232,7 +403,7 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
 
 
 def _name_route(route: Route, meta: dict, req: LoopRequest) -> str:
-    roads = [t for t in route.turns if t["type"] not in ("start", "finish") or t["name"]]
+    roads = [t for t in route.turns if t["name"] and not t["name"].startswith("unnamed")]
     best = max(roads, key=lambda t: t["distance_mi"], default=None)
     via = f" via {best['name'].split(' (')[0]}" if best else ""
     kind = "out-and-back" if req.mode == "out_and_back" else "loop"

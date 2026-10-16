@@ -194,6 +194,11 @@ class RoutingGraph:
         _d, i = self.good_tree.query([xm, ym])
         return int(self.good_idx[i])
 
+    def snap_good_k(self, xm: float, ym: float, k: int) -> list[int]:
+        """k nearest quiet intersections (distinct), nearest first."""
+        _d, idx = self.good_tree.query([xm, ym], k=k)
+        return [int(self.good_idx[i]) for i in np.atleast_1d(idx)]
+
     def shortest_path(
         self, w: np.ndarray, src: int, dst: int, limit: float = np.inf
     ) -> list[int] | None:

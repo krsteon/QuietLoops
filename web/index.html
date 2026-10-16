@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>QuietLoops</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<style>
+  :root {
+    --lts1: #2e9e5b; --lts2: #b5c400; --lts3: #f28c1e; --lts4: #d6322b;
+    --bg: #ffffff; --fg: #1d1d1f; --muted: #6b6b70; --line: #e4e4e8; --accent: #1a73e8;
+    --danger: #c62828; --panel-w: 400px; --sheet-h: 46vh;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; font: 15px/1.35 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; color: var(--fg); background: var(--bg); overflow: hidden; }
+  #map { position: absolute; inset: 0; }
+  button, select, input { font: inherit; }
+  button { min-height: 44px; border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 0 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; width: 100%; }
+  button.small { min-height: 36px; padding: 0 10px; font-size: 13px; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; }
+  label.field { display: block; margin: 10px 0 4px; font-size: 13px; color: var(--muted); }
+  label.field b { color: var(--fg); float: right; }
+  input[type=range] { width: 100%; height: 44px; margin: 0; }
+  select { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 0 10px; }
+  .seg { display: flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .seg button { flex: 1; border: 0; border-radius: 0; min-height: 40px; }
+  .seg button.on { background: var(--accent); color: #fff; }
+
+  /* panel: bottom sheet on phones, left column on wide screens */
+  #panel { position: absolute; left: 0; right: 0; bottom: 0; height: var(--sheet-h); background: var(--bg); border-radius: 16px 16px 0 0; box-shadow: 0 -4px 24px rgba(0,0,0,.18); display: flex; flex-direction: column; z-index: 5; transition: height .2s ease; }
+  #panel.collapsed { height: 64px; }
+  #handle { height: 22px; display: flex; justify-content: center; align-items: center; cursor: pointer; flex: none; }
+  #handle span { width: 44px; height: 5px; border-radius: 3px; background: #c9c9cf; }
+  #tabs { display: flex; gap: 6px; padding: 0 12px 8px; flex: none; }
+  #tabs button { flex: 1; min-height: 36px; border-radius: 8px; }
+  #tabs button.on { background: #e8f0fe; color: var(--accent); border-color: #c6dafc; font-weight: 600; }
+  #content { overflow-y: auto; padding: 0 14px 20px; flex: 1; -webkit-overflow-scrolling: touch; }
+  .tab { display: none; }
+  .tab.on { display: block; }
+  h3 { font-size: 15px; margin: 14px 0 6px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 6px 0; }
+
+  .cand { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 8px 0; cursor: pointer; }
+  .cand.on { border-color: var(--accent); box-shadow: 0 0 0 2px #c6dafc inset; }
+  .cand .title { font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
+  .cand .stats { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .ltsbar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; margin: 6px 0 4px; background: #eee; }
+  .ltsbar i { display: block; height: 100%; }
+  .ltsnums { display: flex; gap: 10px; font-size: 12px; }
+  .ltsnums span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .ltsnums .l1::before { background: var(--lts1); } .ltsnums .l2::before { background: var(--lts2); }
+  .ltsnums .l3::before { background: var(--lts3); } .ltsnums .l4::before { background: var(--lts4); }
+  .viol { color: var(--danger); font-weight: 600; font-size: 13px; margin-top: 4px; }
+  .mini { width: 100%; height: 36px; display: block; margin-top: 4px; }
+  .reasons { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  #route-card { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; }
+  #route-card .big { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; text-align: center; margin: 6px 0; }
+  #route-card .big div { background: #f5f5f7; border-radius: 10px; padding: 8px 4px; }
+  #route-card .big b { display: block; font-size: 18px; }
+  #route-card .big small { color: var(--muted); font-size: 11px; }
+  #profile { width: 100%; height: 110px; display: block; touch-action: none; }
+  #turns { list-style: none; margin: 0; padding: 0; font-size: 13px; max-height: 240px; overflow: auto; }
+  #turns li { display: flex; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+  #turns li .at { color: var(--muted); width: 56px; flex: none; }
+  #turns li .dir { width: 76px; flex: none; font-weight: 600; }
+  details summary { cursor: pointer; font-weight: 600; margin: 8px 0 4px; }
+
+  #legend { position: absolute; top: 10px; right: 10px; background: rgba(255,255,255,.93); border-radius: 10px; padding: 6px 10px; font-size: 12px; z-index: 4; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
+  #legend span { display: inline-flex; align-items: center; margin-right: 8px; }
+  #legend i { width: 14px; height: 4px; display: inline-block; margin-right: 4px; border-radius: 2px; }
+  #legend .ban { background: repeating-linear-gradient(45deg, #d6322b 0 3px, #fff 3px 5px); height: 6px; }
+  #title { position: absolute; top: 10px; left: 10px; z-index: 4; background: rgba(255,255,255,.93); border-radius: 10px; padding: 6px 10px; font-weight: 700; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
+  #title small { font-weight: 400; color: var(--muted); }
+  #toast { position: absolute; left: 50%; top: 56px; transform: translateX(-50%); background: #323232; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px; z-index: 6; display: none; max-width: 90vw; }
+  #busy { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); background: rgba(255,255,255,.95); padding: 12px 18px; border-radius: 12px; z-index: 6; display: none; box-shadow: 0 2px 12px rgba(0,0,0,.25); font-weight: 600; }
+
+  .maplibregl-popup-content { padding: 10px 12px; border-radius: 10px; font-size: 13px; }
+  .popup-actions { display: flex; gap: 6px; margin-top: 8px; }
+  .popup-actions button { flex: 1; min-height: 36px; padding: 0 8px; font-size: 13px; }
+  .via-marker { width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); cursor: grab; }
+  .home-marker { width: 22px; height: 22px; border-radius: 50%; background: #111; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+  .hover-marker { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 3px solid var(--accent); }
+
+  @media (min-width: 900px) {
+    #panel { top: 0; bottom: 0; right: auto; width: var(--panel-w); height: auto !important; border-radius: 0; box-shadow: 4px 0 24px rgba(0,0,0,.15); }
+    #panel.collapsed { height: auto; }
+    #handle { display: none; }
+    #tabs { padding-top: 12px; }
+    #map { left: var(--panel-w); }
+    #title { left: calc(var(--panel-w) + 10px); }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="title">QuietLoops <small id="subtitle">loading…</small></div>
+<div id="legend">
+  <span><i style="background:var(--lts1)"></i>LTS 1</span>
+  <span><i style="background:var(--lts2)"></i>LTS 2</span>
+  <span><i style="background:var(--lts3)"></i>LTS 3</span>
+  <span><i style="background:var(--lts4)"></i>LTS 4</span>
+  <span><i class="ban"></i>banned</span>
+</div>
+<div id="toast"></div>
+<div id="busy">Working…</div>
+
+<div id="panel">
+  <div id="handle"><span></span></div>
+  <div id="tabs">
+    <button id="tab-loops" class="on" data-tab="loops">Loops</button>
+    <button id="tab-manual" data-tab="manual">Manual</button>
+    <button id="tab-route" data-tab="route">Route</button>
+  </div>
+  <div id="content">
+    <section id="loops" class="tab on">
+      <label class="field">Distance <b><span id="distance-val">10</span> mi</b></label>
+      <input id="distance" type="range" min="3" max="30" step="1" value="10">
+      <label class="field">Hill tolerance <b id="hills-val">medium</b></label>
+      <input id="hills" type="range" min="0" max="1" step="0.1" value="0.5">
+      <label class="field">Stress cap (max comfortable LTS)</label>
+      <div class="seg" id="cap">
+        <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button>
+      </div>
+      <label class="field">Shape</label>
+      <div class="seg" id="mode">
+        <button data-v="loop" class="on">Loop</button><button data-v="out_and_back">Out-and-back</button>
+      </div>
+      <label class="field">Direction</label>
+      <select id="bearing">
+        <option value="">Any direction</option>
+        <option value="0">North</option><option value="45">North-east</option>
+        <option value="90">East</option><option value="135">South-east</option>
+        <option value="180">South</option><option value="225">South-west</option>
+        <option value="270">West</option><option value="315">North-west</option>
+      </select>
+      <div style="height:10px"></div>
+      <button id="generate" class="primary">Generate loops</button>
+      <div id="candidates"></div>
+    </section>
+
+    <section id="manual" class="tab">
+      <p class="hint">Tap the map to add via-points in order; the route goes home → points on quiet roads. Drag a marker to move it; long-press (or right-click) a marker to delete it. Tap a road to ban or prefer it.</p>
+      <div class="row">
+        <button id="close-loop" class="small on-toggle">Return home: on</button>
+        <button id="clear-vias" class="small">Clear points</button>
+      </div>
+      <div id="via-list" class="hint"></div>
+      <div id="prefs-summary" class="hint"></div>
+    </section>
+
+    <section id="route" class="tab">
+      <p id="route-empty" class="hint">No route yet. Generate loops or add via-points in Manual mode.</p>
+      <div id="route-card" style="display:none">
+        <div class="title" style="font-weight:600" id="route-name"></div>
+        <div class="big">
+          <div><b id="r-dist">–</b><small>miles</small></div>
+          <div><b id="r-gain">–</b><small>ft gain</small></div>
+          <div><b id="r-grade">–</b><small>max grade</small></div>
+        </div>
+        <div class="ltsbar" id="r-ltsbar"></div>
+        <div class="ltsnums" id="r-ltsnums"></div>
+        <div id="r-viol" class="viol"></div>
+        <div id="r-extra" class="hint"></div>
+        <svg id="profile" viewBox="0 0 400 110" preserveAspectRatio="none"></svg>
+        <div class="hint" id="profile-readout">Hover the profile for distance and elevation</div>
+        <div class="row" style="margin:8px 0">
+          <button id="export-gpx" class="small">Export GPX</button>
+          <button id="fit-route" class="small">Zoom to route</button>
+        </div>
+        <details open><summary id="turns-summary">Turns</summary><ol id="turns"></ol></details>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

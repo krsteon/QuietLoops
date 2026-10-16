@@ -488,11 +488,16 @@ def export_stress_geojson(G: nx.MultiDiGraph, settings: Settings) -> Path:
     """One feature per undirected edge (dedupe reverse directions)."""
     seen: set[str] = set()
     feats = []
+    to_wgs = Transformer.from_crs(f"EPSG:{settings.metric_epsg}", "EPSG:4326", always_xy=True)
     for _u, _v, _k, d in G.edges(keys=True, data=True):
         if d["eid"] in seen:
             continue
         seen.add(d["eid"])
-        coords = [[round(x, 6), round(y, 6)] for x, y in d["geometry"].coords]
+        # simplify ~1.5 m in projected space for a lighter file (display only)
+        geom = d["geometry"]
+        if len(geom.coords) > 2:
+            geom = shp_transform(to_wgs.transform, d["geom_m"].simplify(1.5))
+        coords = [[round(x, 6), round(y, 6)] for x, y in geom.coords]
         feats.append(
             {
                 "type": "Feature",
@@ -510,7 +515,6 @@ def export_stress_geojson(G: nx.MultiDiGraph, settings: Settings) -> Path:
                     "length_mi": round(d["length_m"] / MILE_M, 3),
                     "routable": bool(d["routable"]),
                     "banned": bool(d["ban_ids"]),
-                    "ban_ids": d["ban_ids"],
                 },
             }
         )

@@ -132,7 +132,7 @@ def fill_nan(e: np.ndarray) -> np.ndarray:
 
 
 def gain_and_grades(dists_m: np.ndarray, elevs: np.ndarray) -> tuple[float, float, float]:
-    """Along a polyline: (gain forward, gain reverse, max |grade| over sub-segments >= 20 m)."""
+    """Along a polyline: (gain forward, gain reverse, max |grade| over sub-segments >= 40 m)."""
     e = fill_nan(np.asarray(elevs, dtype=np.float64))
     d = np.asarray(dists_m, dtype=np.float64)
     if len(e) < 2:
@@ -142,6 +142,6 @@ def gain_and_grades(dists_m: np.ndarray, elevs: np.ndarray) -> tuple[float, floa
     gain_rev = float(-de[de < 0].sum())
     seg = np.diff(d)
     with np.errstate(divide="ignore", invalid="ignore"):
-        grades = np.where(seg >= 20, np.abs(de) / np.maximum(seg, 1e-9), 0.0)
+        grades = np.where(seg >= 40, np.abs(de) / np.maximum(seg, 1e-9), 0.0)
     max_grade = float(grades.max()) if len(grades) else 0.0
-    return gain_fwd, gain_rev, min(max_grade, 0.35)
+    return gain_fwd, gain_rev, min(max_grade, 0.25)

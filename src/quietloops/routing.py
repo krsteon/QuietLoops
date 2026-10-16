@@ -53,7 +53,9 @@ class Route:
             "unpaved_miles": round(self.unpaved_miles, 2),
             "crossings": self.crossings,
             "repeated_fraction": round(self.repeated_fraction, 3),
-            "turn_count": len([t for t in self.turns if t["type"] not in ("start", "finish")]),
+            "turn_count": len(
+                [t for t in self.turns if t["type"] not in ("start", "finish", "straight")]
+            ),
             "turns": self.turns,
             "geometry": self.geometry,
             "profile": self.profile,
@@ -73,6 +75,7 @@ def route_nodes(
     reuse_penalty: float = 1.0,
     base_weights: np.ndarray | None = None,
     avoid_edges: list[int] | None = None,
+    limit: float = float("inf"),
 ) -> Route | None:
     """Route through an ordered list of node indices. reuse_penalty > 1 discourages
     later legs from re-using edges of earlier legs (loops instead of out-and-backs)."""
@@ -90,7 +93,7 @@ def route_nodes(
             legs.append(0)
             continue
         w = w0 * reuse
-        path = rg.shortest_path(w, a, b)
+        path = rg.shortest_path(w, a, b, limit=limit)
         if path is None:
             return None
         all_edges.extend(path)
