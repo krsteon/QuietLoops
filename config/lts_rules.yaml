@@ -1,0 +1,118 @@
+# Level of Traffic Stress rules (Bike Ottawa / PeopleForBikes BNA inspired).
+# Edit this file to tune scoring; no code change needed.
+
+# Highway classes a bike may ride on. Anything else is kept for drawing/crossing
+# detection only (trunk, motorway) or dropped.
+routable_classes:
+  [residential, unclassified, tertiary, tertiary_link, secondary, secondary_link,
+   primary, primary_link, living_street, service, cycleway, track, path, footway,
+   pedestrian, bridleway]
+# Kept in the graph as non-routable geometry (for the map and for crossing counts).
+display_only_classes: [trunk, trunk_link, motorway, motorway_link]
+# footway/pedestrian/path/bridleway only count as routable when bicycle is allowed
+needs_bicycle_tag: [footway, pedestrian, bridleway, steps]
+# service roads are dropped unless they look like real through roads
+drop_service_values: [driveway, parking_aisle, drive-through, emergency_access]
+
+# Default speeds (mph) when maxspeed is missing, NJ suburban assumptions.
+default_maxspeed_mph:
+  motorway: 65
+  trunk: 50
+  primary: 45
+  primary_link: 45
+  secondary: 40
+  secondary_link: 40
+  tertiary: 35
+  tertiary_link: 35
+  unclassified: 30
+  residential: 25
+  living_street: 15
+  service: 15
+  track: 10
+  path: 10
+  cycleway: 10
+  footway: 10
+  pedestrian: 10
+  bridleway: 10
+default_lanes: 2
+
+# Penalty multipliers on edge length.
+multipliers:
+  lts: {1: 1.0, 2: 1.15, 3: 2.5, 4: 6.0}
+  ban: 1000.0        # effectively impassable, still routable if nothing else exists
+  user_ban: 1000.0
+  user_prefer: 0.6
+  unpaved: 1.5       # extra multiplier on unpaved surfaces
+
+# Surfaces treated as unpaved (bumps LTS by one class, capped at 4).
+unpaved_surfaces:
+  [gravel, dirt, ground, unpaved, grass, sand, mud, fine_gravel, compacted, earth,
+   woodchips, rock, pebblestone]
+
+# Ordered rules; first match wins. Conditions (all must hold):
+#   highway: [..]        maxspeed_max / maxspeed_min (mph)
+#   lanes_max / lanes_min  cycleway: [..] (any of cycleway, cycleway:left/right/both)
+#   shoulder: true       (shoulder tag present and not "no")
+rules:
+  - name: separated path or cycleway
+    highway: [cycleway, path, track, footway, pedestrian, bridleway]
+    lts: 1
+  - name: protected cycleway alongside road
+    cycleway: [track, separate]
+    lts: 1
+  - name: living street / service road
+    highway: [living_street, service]
+    lts: 1
+  - name: residential <= 25 mph
+    highway: [residential, unclassified]
+    maxspeed_max: 25
+    lanes_max: 2
+    lts: 1
+  - name: residential <= 30 mph
+    highway: [residential, unclassified]
+    maxspeed_max: 30
+    lanes_max: 2
+    lts: 2
+  - name: residential fast or wide
+    highway: [residential, unclassified]
+    lts: 3
+  - name: tertiary with bike lane
+    highway: [tertiary, tertiary_link]
+    cycleway: [lane, shared_lane, shoulder]
+    maxspeed_max: 35
+    lts: 2
+  - name: tertiary with shoulder, two lanes, <= 35
+    highway: [tertiary, tertiary_link]
+    shoulder: true
+    maxspeed_max: 35
+    lanes_max: 2
+    lts: 2
+  - name: tertiary two-lane <= 30
+    highway: [tertiary, tertiary_link]
+    maxspeed_max: 30
+    lanes_max: 2
+    lts: 2
+  - name: tertiary two-lane <= 35 without shoulder
+    highway: [tertiary, tertiary_link]
+    maxspeed_max: 35
+    lanes_max: 2
+    lts: 3
+  - name: tertiary fast or multi-lane
+    highway: [tertiary, tertiary_link]
+    lts: 4
+  - name: secondary/primary with bike lane, slow
+    highway: [secondary, secondary_link, primary, primary_link]
+    cycleway: [lane, shoulder]
+    maxspeed_max: 35
+    lanes_max: 2
+    lts: 3
+  - name: secondary/primary two-lane <= 35
+    highway: [secondary, secondary_link, primary, primary_link]
+    maxspeed_max: 35
+    lanes_max: 2
+    lts: 3
+  - name: secondary/primary multi-lane or >= 40
+    highway: [secondary, secondary_link, primary, primary_link, trunk, trunk_link]
+    lts: 4
+  - name: fallback
+    lts: 3

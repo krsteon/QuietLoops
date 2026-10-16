@@ -1,0 +1,2 @@
+[console_scripts]
+quietloops = quietloops.cli:main

@@ -1,0 +1,42 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "id": "hamburg-tpk-bloomingdale-riverdale",
+        "name": "Paterson-Hamburg Turnpike (CR 694), Bloomingdale center to Riverdale",
+        "kind": "corridor",
+        "match_names": ["Paterson-Hamburg Turnpike", "Hamburg Turnpike", "Paterson Hamburg Turnpike"],
+        "match_refs": ["CR 694"],
+        "buffer_m": 40,
+        "require_tag_match": true,
+        "note": "Riding along it is banned; crossing it at an intersection is fine."
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [-74.3380, 41.0078],
+          [-74.3300, 41.0030],
+          [-74.3200, 40.9980],
+          [-74.3100, 40.9940],
+          [-74.3030, 40.9900]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "id": "nj-23-along",
+        "name": "NJ 23 (riding along, anywhere)",
+        "kind": "named",
+        "match_names": [],
+        "match_refs": ["NJ 23"],
+        "buffer_m": 0,
+        "require_tag_match": true,
+        "note": "Crossing NJ 23 at an intersection is fine; riding along it is banned everywhere."
+      },
+      "geometry": null
+    }
+  ]
+}
