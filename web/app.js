@@ -49,6 +49,7 @@
     document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
     document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("on", s.id === name));
     $("panel").classList.remove("collapsed");
+    $("content").scrollTop = 0;
   }
 
   // ---------- map ----------
