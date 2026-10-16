@@ -19,3 +19,20 @@ Judgment calls made during the unattended build, newest at the bottom.
    anywhere". The Hamburg Turnpike ban is a corridor polyline (buffer + name/ref match).
 6. **Elevation from USGS 3DEP tiles** `n41w075` and `n42w075` (HEAD-checked: 200 OK,
    ~496 MB and ~477 MB); cached in `data/raw/`. Only the bbox window is read into memory.
+7. **Hamburg Turnpike ban geometry is a padded bounding polygon**, not the rough polyline I
+   first drafted (which matched only 2 edges). The polygon spans the two endpoints from the
+   brief padded ~300 m; an edge is banned when its name matches and it lies mostly inside
+   (>= 50 % of its length or >= 60 m). 58 directed edges match ("Paterson-Hamburg Turnpike"
+   with refs CR 694 and CR 511 ALT). **Names take precedence over refs**: matching the ref
+   CR 694 alone also caught "Main Street (CR 694)" in Bloomingdale center, which the brief
+   lists as tolerated, so refs are only used when a ban lists no names (the NJ 23 rule).
+8. **NJ 23 edges are banned by ref anywhere** (1068 directed edges incl. non-routable trunk
+   segments, Pompton Avenue and Newark-Pompton Turnpike sections that carry NJ 23).
+9. **Geofabrik throttles to ~35 KB/s per connection.** The PBF is fetched with 32 parallel
+   HTTP range requests (~1 MB/s total) and reassembled; `ingest.download_pbf` does the same
+   and still never re-downloads an existing file.
+10. **Pre-filter before simplification.** pyrosm's `to_graph` simplifies by itself (without
+    attribute guards), so the pipeline filters non-rideable ways (driveways, footways
+    without bicycle access, steps) on the GeoDataFrame first, builds the graph with
+    `simplify=False`, then runs osmnx `simplify_graph(edge_attrs_differ=...)` once. 10-mile
+    radius: ~46k nodes, ~121k directed edges, build ~130 s.
