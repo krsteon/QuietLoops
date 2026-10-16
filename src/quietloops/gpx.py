@@ -77,6 +77,24 @@ def read_gpx_points(path: Path) -> list[tuple[float, float]]:
     return pts
 
 
+def _densify(x: np.ndarray, y: np.ndarray, step_m: float) -> tuple[np.ndarray, np.ndarray]:
+    """Insert points every step_m along a polyline given in projected metres."""
+    if len(x) < 2:
+        return x, y
+    xs, ys = [x[0]], [y[0]]
+    for i in range(1, len(x)):
+        dx, dy = x[i] - x[i - 1], y[i] - y[i - 1]
+        seg = (dx * dx + dy * dy) ** 0.5
+        k = int(seg // step_m)
+        for j in range(1, k + 1):
+            f = j * step_m / seg
+            xs.append(x[i - 1] + dx * f)
+            ys.append(y[i - 1] + dy * f)
+        xs.append(x[i])
+        ys.append(y[i])
+    return np.array(xs), np.array(ys)
+
+
 class TrackMatcher:
     """Nearest-vertex map matching of a GPX track onto routable edges."""
 
@@ -107,17 +125,25 @@ class TrackMatcher:
         lats = np.array([p[0] for p in points])
         lons = np.array([p[1] for p in points])
         x, y = self.to_m.transform(lons, lats)
+        x, y = _densify(np.asarray(x), np.asarray(y), 10.0)
         d, i = self.tree.query(np.c_[x, y])
         ok = d <= max_dist_m
         edges = self.owner[i[ok]]
-        unique: dict[str, int] = {}
+        n_pts = len(points)
+        hits: dict[str, int] = {}
+        first: dict[str, int] = {}
         for e in edges:
-            unique.setdefault(str(self.rg.eid[e]), int(e))
+            key = str(self.rg.eid[e])
+            hits[key] = hits.get(key, 0) + 1
+            first.setdefault(key, int(e))
+        # points near an intersection also touch the cross street; with the track densified
+        # to 10 m, a ridden edge collects many hits while a touched cross street gets 1-2
+        unique = {k: e for k, e in first.items() if hits[k] >= 3 or self.rg.length[e] < 40}
         eidx = np.array(list(unique.values()), dtype=np.int64)
         length = self.rg.length[eidx] if len(eidx) else np.zeros(0)
         banned = self.rg.banned[eidx] if len(eidx) else np.zeros(0, dtype=bool)
         return {
-            "points": len(points),
+            "points": n_pts,
             "matched_points": int(ok.sum()),
             "matched_fraction": float(ok.mean()) if len(ok) else 0.0,
             "edges": [int(e) for e in eidx],

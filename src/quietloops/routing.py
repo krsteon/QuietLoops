@@ -249,7 +249,9 @@ def _turn_type(delta: float) -> str:
 
 
 def turn_list(rg: RoutingGraph, edges: list[int]) -> list[dict]:
-    """Merge consecutive edges with the same name; drop sub-30 m stubs."""
+    """Merge consecutive edges with the same name; drop sub-30 m stubs.
+    An edge that is the reverse of the previous one (the turnaround of an out-and-back)
+    always starts a new group and is reported as a u-turn, even on the same road."""
     if not edges:
         return []
     groups: list[dict] = []
@@ -257,7 +259,9 @@ def turn_list(rg: RoutingGraph, edges: list[int]) -> list[dict]:
         d = rg.edge_data(e)
         name = _name(d)
         length = float(rg.length[e])
-        if groups and groups[-1]["name"] == name:
+        prev = groups[-1]["edges"][-1] if groups else -1
+        uturn = bool(groups) and int(rg.reverse[prev]) == e
+        if groups and groups[-1]["name"] == name and not uturn:
             g = groups[-1]
             g["length_m"] += length
             g["bearing_end"] = d["bearing_end"]
@@ -271,12 +275,13 @@ def turn_list(rg: RoutingGraph, edges: list[int]) -> list[dict]:
                     "bearing_end": d["bearing_end"],
                     "edges": [e],
                     "node": int(rg.eu[e]),
+                    "uturn": uturn,
                 }
             )
-    # merge stubs into the previous group
+    # merge stubs into the previous group; a u-turn at a dead end can be short, so keep it
     merged: list[dict] = []
     for g in groups:
-        if merged and g["length_m"] < MIN_TURN_STUB_M:
+        if merged and g["length_m"] < MIN_TURN_STUB_M and not g["uturn"]:
             merged[-1]["length_m"] += g["length_m"]
             merged[-1]["bearing_end"] = g["bearing_end"]
             merged[-1]["edges"].extend(g["edges"])
@@ -288,6 +293,8 @@ def turn_list(rg: RoutingGraph, edges: list[int]) -> list[dict]:
         lon, lat = rg.lonlat(g["node"])
         if i == 0:
             t = "start"
+        elif g["uturn"]:
+            t = "u-turn"
         else:
             delta = (g["bearing_start"] - merged[i - 1]["bearing_end"] + 540) % 360 - 180
             t = _turn_type(delta)

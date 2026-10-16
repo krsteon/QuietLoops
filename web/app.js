@@ -13,6 +13,7 @@
     vias: [],             // [{lat, lon, marker}]
     closeLoop: true,
     userPrefs: { banned: [], preferred: [] },
+    stress: null,         // /stress.geojson FeatureCollection, fetched once on load
     hoverMarker: null,
     busy: 0,
   };
@@ -68,7 +69,7 @@
       },
       layers: [{ id: "osm", type: "raster", source: "osm", paint: { "raster-saturation": -0.6, "raster-opacity": 0.85 } }],
     },
-    center: [-74.335, 40.9944],
+    center: [-74.335, 40.9944], // placeholder; loadConfig() recentres on the configured home
     zoom: 12.5,
     attributionControl: { compact: true },
   });
@@ -78,7 +79,14 @@
   const empty = { type: "FeatureCollection", features: [] };
 
   map.on("load", async () => {
-    map.addSource("stress", { type: "geojson", data: "/stress.geojson" });
+    // fetch the stress network once; drawUserPrefs() reuses state.stress instead of re-fetching
+    try {
+      state.stress = await (await api("/stress.geojson")).json();
+    } catch (e) {
+      state.stress = empty;
+      toast("No stress map yet: run `make build`.", 6000);
+    }
+    map.addSource("stress", { type: "geojson", data: state.stress });
     map.addSource("bans", { type: "geojson", data: empty });
     map.addSource("route", { type: "geojson", data: empty });
     map.addSource("userprefs", { type: "geojson", data: empty });
@@ -117,6 +125,7 @@
       state.config = await (await api("/api/config")).json();
       state.userPrefs = state.config.user_prefs || state.userPrefs;
       const h = state.config.home;
+      map.jumpTo({ center: [h.lon, h.lat] });
       const el = document.createElement("div");
       el.className = "home-marker";
       el.title = h.name;
@@ -139,19 +148,14 @@
   }
 
   function drawUserPrefs() {
-    // highlight banned / preferred roads using the stress layer geometry
-    const src = map.getSource("stress");
-    if (!src || !src._data || typeof src._data === "string") {
-      // source still loading from URL; fetch once and cache
-      fetch("/stress.geojson").then((r) => r.json()).then((fc) => { state.stress = fc; drawUserPrefs(); });
-      return;
-    }
-    const fc = state.stress || src._data;
-    if (!fc.features) return;
+    // highlight banned / preferred roads using the stress geometry cached in state.stress
+    const fc = state.stress;
+    const src = map.getSource("userprefs");
+    if (!fc || !fc.features || !src) return;
     const b = new Set(state.userPrefs.banned), p = new Set(state.userPrefs.preferred);
     const features = fc.features.filter((f) => b.has(f.properties.eid) || p.has(f.properties.eid))
       .map((f) => ({ type: "Feature", geometry: f.geometry, properties: { kind: b.has(f.properties.eid) ? "banned" : "preferred" } }));
-    map.getSource("userprefs").setData({ type: "FeatureCollection", features });
+    src.setData({ type: "FeatureCollection", features });
   }
 
   // ---------- loops tab ----------

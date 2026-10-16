@@ -29,6 +29,9 @@ from .elevation import ElevationSampler, gain_and_grades, sample_valhalla
 
 log = logging.getLogger(__name__)
 
+# banned-road edges shorter than this are intersection connectors (crossings)
+CROSSING_CONNECTOR_M = 30.0
+
 TAG_COLUMNS = [
     "highway",
     "name",
@@ -186,7 +189,16 @@ def load_raw_graph(settings: Settings, radius_miles: float) -> nx.MultiDiGraph:
     used = set(edges["u"]) | set(edges["v"])
     nodes = nodes.loc[nodes["id"].isin(used)].copy()
     log.info("filtered to %d edge segments, %d nodes", len(edges), len(nodes))
-    G = osm.to_graph(nodes, edges, graph_type="networkx", osmnx_compatible=True, simplify=False)
+    # network_type="cycling" makes pyrosm honour oneway / oneway=-1 / oneway:bicycle;
+    # with "all" it forces every edge bidirectional
+    G = osm.to_graph(
+        nodes,
+        edges,
+        graph_type="networkx",
+        network_type="cycling",
+        osmnx_compatible=True,
+        simplify=False,
+    )
     G.graph["crs"] = "EPSG:4326"
     G.graph["simplified"] = False
     return G
@@ -236,6 +248,13 @@ def annotate(G: nx.MultiDiGraph, settings: Settings, rules: dict) -> None:
             geom = LineString(
                 [(G.nodes[u]["x"], G.nodes[u]["y"]), (G.nodes[v]["x"], G.nodes[v]["y"])]
             )
+            d["geometry"] = geom
+        coords = list(geom.coords)
+        ux, uy = G.nodes[u]["x"], G.nodes[u]["y"]
+        d_first = (coords[0][0] - ux) ** 2 + (coords[0][1] - uy) ** 2
+        d_last = (coords[-1][0] - ux) ** 2 + (coords[-1][1] - uy) ** 2
+        if d_last < d_first:  # stored v -> u: flip so gain/profile follow travel direction
+            geom = LineString(coords[::-1])
             d["geometry"] = geom
         pgeom = shp_transform(to_m.transform, geom)
         d["geom_m"] = pgeom
@@ -290,6 +309,7 @@ KEEP_EDGE_ATTRS = {
     "bearing_end",
     "ban_ids",
     "ban_mult",
+    "crossing_of",
     "gain_m",
     "loss_m",
     "max_grade",
@@ -333,9 +353,8 @@ def apply_bans(G: nx.MultiDiGraph, settings: Settings, rules: dict, bans: dict) 
             elif buffer_m > 0:
                 zone = zone.buffer(buffer_m)
         n = 0
+        connectors = 0
         for _u, _v, _k, d in G.edges(keys=True, data=True):
-            if d.get("display_only") and not d.get("routable"):
-                pass  # still mark for display
             # names take precedence: a ref alone (CR 694) also covers tolerated streets
             # such as Main Street, so refs only count when no names are listed
             tag_hit = bool(_names_of(d) & (names if names else refs))
@@ -349,11 +368,19 @@ def apply_bans(G: nx.MultiDiGraph, settings: Settings, rules: dict, bans: dict) 
                 hit = geo_hit and (tag_hit or not require_tag)
             else:
                 hit = tag_hit
+            if hit and d["length_m"] < CROSSING_CONNECTOR_M:
+                # a few-metre stub of the banned road between two cross-street nodes is
+                # how OSM models an intersection; using it is crossing, not riding along
+                d["crossing_of"] = bid
+                connectors += 1
+                hit = False
             if hit:
                 d["ban_ids"].append(bid)
                 d["ban_mult"] = ban_mult
                 n += 1
         counts[bid] = n
+        if connectors:
+            log.info("ban %s: %d short connector edges left as crossings", bid, connectors)
         log.info("ban %s matched %d edges", bid, n)
     return counts
 

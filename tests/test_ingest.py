@@ -82,3 +82,70 @@ def test_elevation_present(graph):
     assert graph.graph["elevation_source"] in ("3dep", "valhalla")
     home = graph.graph["home_node"]
     assert 50 < graph.nodes[home]["elev"] < 400  # Butler sits around 150-200 m
+
+
+def test_oneway_streets_are_directed(graph):
+    """oneway=yes roads (without oneway:bicycle=no) must not have a mirrored reverse edge.
+
+    Loop roads and divided roads legitimately have u->v and v->u edges that are
+    different pieces of asphalt, so only exact reversed copies count.
+    """
+    first = {}
+    for u, v, _k, d in graph.edges(keys=True, data=True):
+        if d["routable"]:
+            first.setdefault((u, v), d)
+    oneway = [
+        ((u, v), d)
+        for (u, v), d in first.items()
+        if u != v and str(d.get("oneway")).lower() in ("yes", "true", "1", "-1")
+    ]
+    assert len(oneway) > 100
+    mirrored = 0
+    for (u, v), d in oneway:
+        r = first.get((v, u))
+        if r is None:
+            continue
+        if list(r["geometry"].coords) == list(d["geometry"].coords)[::-1]:
+            mirrored += 1
+    assert mirrored == 0, f"{mirrored}/{len(oneway)} one-way edges have a mirrored reverse"
+
+
+def test_edge_geometry_runs_from_u_to_v(graph):
+    bad = 0
+    for u, v, _k, d in graph.edges(keys=True, data=True):
+        c = list(d["geometry"].coords)
+        du = (c[0][0] - graph.nodes[u]["x"]) ** 2 + (c[0][1] - graph.nodes[u]["y"]) ** 2
+        dv = (c[0][0] - graph.nodes[v]["x"]) ** 2 + (c[0][1] - graph.nodes[v]["y"]) ** 2
+        if dv < du:
+            bad += 1
+    assert bad == 0, f"{bad} edges have geometry stored v->u"
+
+
+def test_reverse_edges_have_mirrored_gain(graph):
+    """gain(u->v) must equal loss(v->u) for two-way roads."""
+    data = {}
+    for u, v, k, d in graph.edges(keys=True, data=True):
+        if k == 0:
+            data[(u, v)] = d
+    checked = mismatched = 0
+    for (u, v), d in data.items():
+        r = data.get((v, u))
+        if r is None:
+            continue
+        checked += 1
+        if abs(d["gain_m"] - r["loss_m"]) > 0.5:
+            mismatched += 1
+    assert checked > 1000
+    assert mismatched < 0.01 * checked, f"{mismatched}/{checked} reverse pairs disagree on gain"
+
+
+def test_short_banned_connectors_are_crossings_not_bans(graph):
+    """Few-metre stubs of a banned road between cross streets model an intersection."""
+    connectors = [d for _u, _v, _k, d in graph.edges(keys=True, data=True) if d.get("crossing_of")]
+    assert connectors, "expected some intersection connectors on banned roads"
+    for d in connectors:
+        assert d["length_m"] < 30
+        assert d["ban_mult"] == 1.0 and d["ban_ids"] == []
+    for _u, _v, _k, d in graph.edges(keys=True, data=True):
+        if d["ban_ids"]:
+            assert d["length_m"] >= 30

@@ -53,6 +53,9 @@ class RoutingGraph:
         self._build_nodes()
         self._build_edges()
         self._build_lookups()
+        # home uses the same edge-based snapping as every other input point
+        self.home = self.snap(settings.home_lat, settings.home_lon)
+        self.home_node = int(self.node_ids[self.home])
 
     # ---- construction -------------------------------------------------
     def _build_nodes(self) -> None:
@@ -130,6 +133,13 @@ class RoutingGraph:
         routable_idx = np.where(self.node_routable)[0]
         self.routable_idx = routable_idx
         self.tree = cKDTree(np.c_[self.xm[routable_idx], self.ym[routable_idx]])
+        self._to_m = Transformer.from_crs(
+            "EPSG:4326", f"EPSG:{self.settings.metric_epsg}", always_xy=True
+        )
+        self._from_m = Transformer.from_crs(
+            f"EPSG:{self.settings.metric_epsg}", "EPSG:4326", always_xy=True
+        )
+        self._build_edge_tree()
         # "good" via-point candidates: degree >= 2 over LTS<=2 non-banned edges
         deg: dict[int, int] = {}
         for i in range(self.n_edges):
@@ -141,6 +151,39 @@ class RoutingGraph:
             good = routable_idx
         self.good_idx = good
         self.good_tree = cKDTree(np.c_[self.xm[good], self.ym[good]])
+
+    def _build_edge_tree(self, step_m: float = 15.0) -> None:
+        """Densified vertex KD-tree over routable edges, each point tagged with its edge index.
+
+        Geometry is shared by both directions of an eid, so only one direction is densified.
+        Every geometry vertex is kept and a point is added every ~step_m along long segments
+        (same idea as gpx.TrackMatcher, vectorised).
+        """
+        reps = [idx[0] for idx in self.eid_to_edges.values()]
+        chunks, owners = [], []
+        for e in reps:
+            c = np.asarray(self.edge_data(e)["geom_m"].coords, dtype=float)[:, :2]
+            chunks.append(c)
+            owners.append(np.full(len(c), e, dtype=np.int64))
+        if not chunks:
+            self._edge_pts = np.zeros((0, 2))
+            self._edge_owner = np.zeros(0, dtype=np.int64)
+            self._edge_tree = None
+            return
+        pts = np.concatenate(chunks)
+        owner = np.concatenate(owners)
+        # segments = consecutive vertices of the same edge
+        same = owner[:-1] == owner[1:]
+        a, b, seg_owner = pts[:-1][same], pts[1:][same], owner[:-1][same]
+        seg = np.hypot(b[:, 0] - a[:, 0], b[:, 1] - a[:, 1])
+        k = np.floor_divide(seg, step_m).astype(np.int64)  # extra points per segment
+        rep = np.repeat(np.arange(len(seg)), k)
+        j = np.arange(len(rep)) - np.repeat(np.cumsum(k) - k, k) + 1
+        f = (j * step_m / seg[rep])[:, None]
+        extra = a[rep] + (b[rep] - a[rep]) * f
+        self._edge_pts = np.vstack([pts, extra])
+        self._edge_owner = np.concatenate([owner, seg_owner[rep]])
+        self._edge_tree = cKDTree(self._edge_pts)
 
     # ---- weights --------------------------------------------------------
     def weights(self, prefs: Prefs, reuse: np.ndarray | None = None) -> np.ndarray:
@@ -182,13 +225,70 @@ class RoutingGraph:
 
     # ---- queries --------------------------------------------------------
     def snap(self, lat: float, lon: float) -> int:
-        """Nearest routable node index to a WGS84 point."""
-        to_m = Transformer.from_crs(
-            "EPSG:4326", f"EPSG:{self.settings.metric_epsg}", always_xy=True
-        )
-        x, y = to_m.transform(lon, lat)
+        """Node index at the nearer end of the routable edge closest to a WGS84 point."""
+        x, y = self._to_m.transform(lon, lat)
+        e, _px, _py, _d = self._nearest_edge(x, y)
+        if e < 0:
+            return self._snap_node(x, y)
+        return self._nearer_endpoint(e, x, y)
+
+    def snap_point(self, lat: float, lon: float) -> tuple[int, float, float, float]:
+        """(node index, lon, lat, distance_m) of the closest point on the nearest routable edge.
+
+        The node is the end of that edge nearer to the query; lon/lat is the foot of the
+        perpendicular onto the edge geometry (WGS84); distance_m is query -> that point.
+        """
+        x, y = self._to_m.transform(lon, lat)
+        e, px, py, d = self._nearest_edge(x, y)
+        if e < 0:
+            node = self._snap_node(x, y)
+            px, py = float(self.xm[node]), float(self.ym[node])
+            d = math.hypot(px - x, py - y)
+        else:
+            node = self._nearer_endpoint(e, x, y)
+        plon, plat = self._from_m.transform(px, py)
+        return node, float(plon), float(plat), float(d)
+
+    def _snap_node(self, x: float, y: float) -> int:
+        """Nearest routable node in projected coordinates (fallback when there are no edges)."""
         _d, i = self.tree.query([x, y])
         return int(self.routable_idx[i])
+
+    def _nearest_edge(self, x: float, y: float, k: int = 8) -> tuple[int, float, float, float]:
+        """(edge, px, py, dist_m): the routable edge whose geometry is closest to (x, y).
+
+        The k nearest densified vertices give candidate edges; the exact perpendicular
+        distance to each candidate's polyline picks the winner. (-1, x, y, inf) if no edges.
+        """
+        if self._edge_tree is None:
+            return -1, x, y, math.inf
+        _d, idx = self._edge_tree.query([x, y], k=min(k, len(self._edge_owner)))
+        best = (-1, x, y, math.inf)
+        for e in {int(self._edge_owner[i]) for i in np.atleast_1d(idx)}:
+            px, py, d = self._nearest_on_edge(e, x, y)
+            if d < best[3]:
+                best = (e, px, py, d)
+        return best
+
+    def _nearest_on_edge(self, e: int, x: float, y: float) -> tuple[float, float, float]:
+        """Closest point on edge e's projected polyline to (x, y) and its distance."""
+        c = np.asarray(self.edge_data(e)["geom_m"].coords, dtype=float)[:, :2]
+        if len(c) < 2:
+            return float(c[0, 0]), float(c[0, 1]), math.hypot(c[0, 0] - x, c[0, 1] - y)
+        a, ab = c[:-1], c[1:] - c[:-1]
+        denom = (ab * ab).sum(axis=1)
+        safe = np.where(denom > 0, denom, 1.0)
+        t = np.clip(((np.array([x, y]) - a) * ab).sum(axis=1) / safe, 0.0, 1.0)
+        proj = a + ab * np.where(denom > 0, t, 0.0)[:, None]
+        d = np.hypot(proj[:, 0] - x, proj[:, 1] - y)
+        i = int(np.argmin(d))
+        return float(proj[i, 0]), float(proj[i, 1]), float(d[i])
+
+    def _nearer_endpoint(self, e: int, x: float, y: float) -> int:
+        u, v = int(self.eu[e]), int(self.ev[e])
+        du = (self.xm[u] - x) ** 2 + (self.ym[u] - y) ** 2
+        dv = (self.xm[v] - x) ** 2 + (self.ym[v] - y) ** 2
+        return u if du <= dv else v
 
     def snap_good(self, xm: float, ym: float) -> int:
         _d, i = self.good_tree.query([xm, ym])

@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, conlist, field_validator
 
 from .config import load_bans, load_settings, load_user_prefs, save_user_prefs
 from .graph import Prefs, RoutingGraph
@@ -18,6 +19,7 @@ from .graph import Prefs, RoutingGraph
 log = logging.getLogger(__name__)
 
 app = FastAPI(title="QuietLoops", version="0.1.0")
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 _lock = threading.Lock()
 _rg: RoutingGraph | None = None
 
@@ -32,6 +34,19 @@ def get_graph() -> RoutingGraph:
         return _rg
 
 
+# a single [lat, lon] pair; range-checked by _check_points below
+LatLon = conlist(float, min_length=2, max_length=2)
+
+
+def _check_points(points: list[list[float]]) -> list[list[float]]:
+    for i, (lat, lon) in enumerate(points):
+        if not -90 <= lat <= 90:
+            raise ValueError(f"point {i}: latitude {lat} out of range [-90, 90]")
+        if not -180 <= lon <= 180:
+            raise ValueError(f"point {i}: longitude {lon} out of range [-180, 180]")
+    return points
+
+
 class PrefsIn(BaseModel):
     hill_tolerance: float = Field(0.5, ge=0, le=1)
     stress_cap: int = Field(4, ge=1, le=4)
@@ -42,21 +57,25 @@ class PrefsIn(BaseModel):
 
 
 class RouteIn(BaseModel):
-    points: list[list[float]]  # [[lat, lon], ...] ordered, first is start
+    points: list[LatLon] = Field(min_length=1)  # [[lat, lon], ...] ordered, first is start
     prefs: PrefsIn = Field(default_factory=PrefsIn)
     close_loop: bool = False  # append home at the end
+
+    _check_points = field_validator("points")(_check_points)
 
 
 class LoopsIn(BaseModel):
     distance_mi: float = Field(10, ge=1, le=60)
     hill_tolerance: float = Field(0.5, ge=0, le=1)
     stress_cap: int = Field(4, ge=1, le=4)
-    mode: str = "loop"
+    mode: Literal["loop", "out_and_back"] = "loop"
     bearing: float | None = None
-    must_visit: list[list[float]] = Field(default_factory=list)
+    must_visit: list[LatLon] = Field(default_factory=list)
     reuse_strength: float = Field(3.0, ge=1, le=20)
     n: int = Field(5, ge=1, le=10)
     prefs: PrefsIn = Field(default_factory=PrefsIn)
+
+    _check_must_visit = field_validator("must_visit")(_check_points)
 
 
 class GpxIn(BaseModel):
@@ -157,7 +176,15 @@ def gpx(body: GpxIn) -> Response:
     from .gpx import route_to_gpx, safe_filename
 
     name = body.name or body.route.get("name") or "quietloops"
-    xml = route_to_gpx(body.route, name)
+    if not isinstance(name, str):
+        raise HTTPException(422, "name must be a string")
+    missing = [k for k in ("geometry", "turns") if k not in body.route]
+    if missing:
+        raise HTTPException(422, f"route is missing {', '.join(missing)}")
+    try:
+        xml = route_to_gpx(body.route, name)
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        raise HTTPException(422, f"malformed route: {e!r}") from e
     return Response(
         content=xml,
         media_type="application/gpx+xml",

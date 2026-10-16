@@ -64,3 +64,20 @@ Judgment calls made during the unattended build, newest at the bottom.
     red line (MapLibre has no line hatch pattern) to read as "hatched red".
 19. **Elevation max grade** uses sub-segments >= 40 m and caps at 25 %; 3DEP nearest-cell
     sampling on 20 m segments produced spurious 18 % grades near home.
+20. **Review pass (fresh subagent vs the brief) found three real pipeline bugs, all fixed:**
+    (a) pyrosm's `to_graph` forces every edge bidirectional when the network type is "all",
+    so one-way streets were rideable both ways; the graph is now built with
+    `network_type="cycling"` (honours `oneway`, `oneway=-1`, `oneway:bicycle`) on top of the
+    custom "all" filter. (b) ~18 % of edges had their geometry stored v->u (pyrosm's reverse
+    copies keep the original coordinate order), so gain/loss and profiles ran backwards on
+    them; `annotate` now flips any geometry whose first vertex is nearer node v.
+    (c) OSM models an intersection with the banned turnpike as a few-metre stub of the
+    turnpike between two cross-street nodes; those stubs were x1000 and reported as
+    "violations (0.0 mi)" on every legitimate crossing. Banned-road edges shorter than 30 m
+    (`CROSSING_CONNECTOR_M`) are now left unbanned and tagged `crossing_of`.
+21. **Snap to edge, not node**: via-points and manual taps snap to the nearest point on a
+    routable edge (densified vertex KD-tree) and route from that edge's nearer endpoint.
+22. **Smaller review items fixed in the same pass**: u-turn entry at out-and-back turnarounds,
+    stress GeoJSON fetched once (and gzip-compressed by the API), map recentres on the home
+    from `/api/config`, API input validation (422 instead of 500), Playwright script asserts
+    the manual route is really a new "Manual route" through the clicked points.

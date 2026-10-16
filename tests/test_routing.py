@@ -15,6 +15,15 @@ def prefs():
     return Prefs()
 
 
+def test_home_to_bloomingdale_crosses_hamburg_without_violation(rg, prefs):
+    """Crossing the banned turnpike at an intersection is fine and must not be reported."""
+    home = (rg.settings.home_lat, rg.settings.home_lon)
+    r = route_points(rg, [home, BLOOMINGDALE], prefs)
+    assert r is not None and r.distance_mi > 1
+    assert r.banned_miles == 0, r.violations
+    assert r.violations == []
+
+
 def test_bloomingdale_to_riverdale_avoids_hamburg_when_possible(rg, prefs):
     r = route_points(rg, [BLOOMINGDALE, RIVERDALE], prefs)
     assert r is not None

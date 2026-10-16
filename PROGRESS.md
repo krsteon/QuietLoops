@@ -22,28 +22,41 @@ User road bans/preferences from the UI: `config/user_prefs.json`.
 - **Phase 1 — data + stress map**: pyrosm reads the Geofabrik NJ extract inside home ± 10 mi
   (works up to 25), osmnx simplification, LTS 1–4 per edge from a YAML rule table, penalty
   weights (LTS ×1/1.15/2.5/6, bans ×1000), bans matched by polygon + name (Hamburg Tpk,
-  58 directed edges) and by ref (NJ 23, 1068 edges), elevation from USGS 3DEP 1/3" tiles
-  (per-vertex, gain/loss/max grade per edge), `data/derived/stress.geojson` export,
-  `quietloops stats`. 10-mile radius: 46k nodes, 111k routable directed edges.
+  42 directed edges) and by ref (NJ 23, 490 edges), elevation from USGS 3DEP 1/3" tiles
+  (per-vertex, gain/loss/max grade per edge, geometry oriented u->v), one-way streets
+  honoured (`oneway`, `oneway:bicycle`), few-metre banned stubs at intersections kept as
+  crossings, `data/derived/stress.geojson` export, `quietloops stats`. 10-mile radius:
+  45.5k nodes, 104.6k routable directed edges, build ~2.3 min.
 - **Phase 2 — routing + loops**: Dijkstra on scipy CSR with per-request weights (hill
-  tolerance, stress cap, user bans/preferences, re-use penalty); ordered via-points; route
+  tolerance, stress cap, user bans/preferences, re-use penalty); input points snap to the
+  nearest routable edge; ordered via-points; route
   stats (distance, gain, max grade, miles per LTS, banned-road violations, unpaved miles,
   major-road crossings, repeated fraction), merged turn list (same-name merge, <30 m stubs
-  dropped). Loop generator: 12 bearings × (lollipop + 3 triangle shapes) with rescaling,
-  k-nearest-via refinement and a stretch pass, scored and explained, Jaccard-deduped; also
-  out-and-back mode, preferred bearing and must-visit points. 5/10/15-mile requests return
-  ≥3 candidates within ±10 % in 3–8 s. GPX 1.1 export with elevation + turn waypoints.
+  dropped, u-turn entry at out-and-back turnarounds). Loop generator: 12 bearings ×
+  (lollipop + 3 triangle shapes) with rescaling, then k-nearest-via refinement, shape
+  diversity (asymmetric triangles, re-use variants) and a stretch pass, all until N
+  Jaccard-distinct candidates sit inside ±10 %; scored and explained; also out-and-back
+  mode (avoids one-way roads outbound), preferred bearing and must-visit points. 10-mile
+  requests return 5 candidates in ~3.5 s; 15-mile ~5 s; 5-mile needs every pass and takes
+  ~13 s because the quiet network near home is thin. GPX 1.1 export with elevation + turn
+  waypoints.
 - **Phase 3 — web UI** (`web/`, MapLibre GL, OSM raster tiles, no build step): LTS-colored
   stress layer, home marker, hatched-red bans, loop panel (distance/hills/stress cap/shape/
   direction, candidates with LTS bars, mini profiles, reasons), route card (stats, violations
   in red, elevation profile with hover + map marker, turn list, GPX export), manual mode
   (tap to add via-points, drag to move, long-press/right-click to delete, live re-route),
-  tap a road to ban/prefer it (persisted via `/prefs`). Bottom sheet on phones, side panel
-  on desktop. Playwright script captures both sizes.
-- **Tests** (`make check`): LTS table, tile math, graph connectivity, ban edges, routing
-  (violations, via order, stats, user bans, stress cap), loops (count/window/bans/speed/
-  out-and-back/dedupe/must-visit), GPX round-trip, API endpoints. Fixture map-match tests
-  skip because `fixtures/` is empty on this machine.
+  tap a road to ban/prefer it or add a via-point there (persisted via `/prefs`). Bottom
+  sheet on phones, side panel on desktop; map recentres on the configured home. The stress
+  layer is fetched once and served gzip-compressed. Playwright script captures both sizes
+  and asserts the manual route is a new route through the clicked points.
+- **Tests** (`make check`, 71 passed): LTS table, tile math, graph connectivity, ban edges,
+  one-way directedness, geometry orientation, mirrored gain, crossing connectors, routing
+  (crossing without violation, via order, stats, user bans, stress cap), loops (count/window/
+  bans/speed/out-and-back/dedupe/must-visit), GPX round-trip, track matcher, API endpoints
+  (incl. 422 on bad input). Fixture map-match tests skip because `fixtures/` is empty here.
+- **Review**: a fresh subagent reviewed the build against the brief; its three high-severity
+  findings (one-way streets, reversed edge geometry, crossing connectors banned) and five
+  medium/low ones were fixed and adversarially re-verified (see DECISIONS.md 20–22).
 
 ## What is missing / stubbed
 
@@ -55,6 +68,10 @@ User road bans/preferences from the UI: `config/user_prefs.json`.
 - Elevation sampling is nearest-cell (10 m); max-grade values are noisy on short edges.
 - Crossing count treats any node shared with a trunk/primary way as a crossing (includes
   T-junctions where the route only touches the major road).
+- 5-mile loop requests take ~13 s (10-mile: ~3.5 s); the short-loop passes could stop
+  earlier with a smarter distance model.
+- 25-mile radius: the pipeline handles it (4 elevation tiles, `make build --radius`), but the
+  single-file stress layer would be ~6× larger; not exercised in this run.
 
 ## Next five steps
 

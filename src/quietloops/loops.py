@@ -89,6 +89,10 @@ def score(route: Route, req: LoopRequest) -> tuple[float, list[str]]:
         s_repeat = 4.0 * route.repeated_fraction
         if route.repeated_fraction > 0.1:
             reasons.append(f"{route.repeated_fraction * 100:.0f}% of distance repeats roads")
+    else:  # out-and-back: the return should retrace the outbound (fraction ~0.5)
+        s_repeat = 8.0 * max(0.5 - route.repeated_fraction, 0.0)
+        if route.repeated_fraction < 0.4:
+            reasons.append("return leg differs from outbound (one-way roads)")
     s_cross = 0.15 * route.crossings
     if route.crossings:
         reasons.append(f"{route.crossings} major-road crossing(s)")
@@ -188,7 +192,9 @@ def _out_and_back_candidate(
     chain = [n for i, n in enumerate(chain) if i == 0 or n != chain[i - 1]]
     if len(chain) < 2:
         return None
-    out = route_nodes(rg, chain, prefs, base_weights=w0, limit=_leg_limit(req))
+    # one-way roads cannot be ridden back, so discourage them on the way out
+    w_out = w0 * np.where(rg.reverse < 0, 4.0, 1.0)
+    out = route_nodes(rg, chain, prefs, base_weights=w_out, limit=_leg_limit(req))
     if out is None:
         return None
     back: list[int] = []
@@ -289,13 +295,16 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
             )
 
     def in_window() -> int:
-        """Distinct candidates (by edge set) inside +-10 % of the target."""
-        keys = {
-            frozenset(c[2].extra.get("eids", []))
-            for c in candidates
-            if abs(c[2].distance_m - target_m) / target_m <= 0.10
-        }
-        return len(keys)
+        """Candidates inside +-10 % of the target that are distinct at the dedupe threshold."""
+        kept: list[set[str]] = []
+        for c in candidates:
+            if abs(c[2].distance_m - target_m) / target_m > 0.10:
+                continue
+            eids = set(c[2].extra.get("eids", []))
+            if any(jaccard(eids, k) > jac for k in kept):
+                continue
+            kept.append(eids)
+        return len(kept)
 
     # short loops snap onto few quiet intersections, so the rescaling above can stall;
     # refine with lollipops through the k nearest quiet intersections over a finer radius
@@ -304,12 +313,12 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
     t_start = time.time()
     if req.mode != "out_and_back":
         tried_vias: set[int] = set()
-        for scale in (0.85, 1.15, 0.7, 1.3, 0.55, 1.45):
+        for scale in (0.85, 1.15, 0.7, 1.3, 0.55, 1.45, 1.6, 0.45):
             if in_window() >= req.n or time.time() - t_start > 12.0:
                 break
             for bearing in _bearings(req, step):
                 xm, ym = rg.offset_point(bearing, scale * (target_m / 2.0) / detour)
-                for via in rg.snap_good_k(xm, ym, 3):
+                for via in rg.snap_good_k(xm, ym, 5):
                     if via in tried_vias:
                         continue
                     tried_vias.add(via)
@@ -337,6 +346,29 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
             r.extra["via_nodes"] = list(nodes)
         return r
 
+    # shape diversity pass: asymmetric triangles and different re-use penalties give
+    # loops through other streets when the symmetric shapes all collapse onto one road
+    if req.mode != "out_and_back" and in_window() < req.n:
+        half = 45.0
+        radius = target_m / (detour * (2.0 + 2.0 * math.sin(math.radians(half))))
+        for bearing in _bearings(req, step):
+            if in_window() >= req.n or time.time() - t_start > 15.0:
+                break
+            for ra, rb in ((0.65, 1.35), (1.35, 0.65)):
+                v1 = rg.snap_good(*rg.offset_point(bearing - half, ra * radius))
+                v2 = rg.snap_good(*rg.offset_point(bearing + half, rb * radius))
+                if v1 != v2:
+                    consider(
+                        chain_route([v1, v2], req.reuse_strength),
+                        {"bearing": bearing, "shape": "asymmetric"},
+                    )
+            via = rg.snap_good(*rg.offset_point(bearing, (target_m / 2.0) / detour))
+            for reuse in (1.5, 8.0):
+                consider(
+                    chain_route([via], reuse),
+                    {"bearing": bearing, "shape": f"lollipop-reuse{reuse}"},
+                )
+
     # stretch pass: loops that came out short get a second via offset from their far
     # point by the missing distance; slightly long lollipops get a softer re-use penalty
     if req.mode != "out_and_back" and in_window() < req.n:
@@ -345,7 +377,7 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
         short.sort(key=lambda c: -c[2].distance_m)
         log.debug("stretch pass: %d candidates so far, %d short", len(snapshot), len(short))
         seen_pairs: set[tuple] = set()
-        for _s, _reasons, route, meta in short[:8]:
+        for _s, _reasons, route, meta in short[:12]:
             if in_window() >= req.n or time.time() - t_start > 15.0:
                 break
             nodes = route.extra.get("via_nodes") or []
@@ -353,7 +385,7 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
                 continue
             far = nodes[-1]
             off = (target_m - route.distance_m) / 2.0 / detour
-            for ang in (0.0, 90.0, -90.0, 45.0, -45.0, 180.0):
+            for ang in (0.0, 90.0, -90.0, 45.0, -45.0, 135.0, -135.0, 180.0):
                 b = math.radians(meta["bearing"] + ang)
                 via2 = rg.snap_good(rg.xm[far] + off * math.sin(b), rg.ym[far] + off * math.cos(b))
                 for pair in ((far, via2), (via2, far)):
@@ -385,14 +417,28 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
     log.debug("%d candidates considered, %d inside +-10%%", len(candidates), in_window())
     # rank: candidates inside +-10 % of the target first, then by score
     candidates.sort(key=lambda c: (abs(c[2].distance_m - target_m) / target_m > 0.10, c[0]))
-    chosen: list[tuple[float, list[str], Route, dict]] = []
-    for cand in candidates:
-        eids = set(cand[2].extra.get("eids", []))
-        if any(jaccard(eids, set(c[2].extra.get("eids", []))) > jac for c in chosen):
-            continue
-        chosen.append(cand)
-        if len(chosen) >= req.n:
-            break
+
+    def select(threshold: float) -> list[tuple[float, list[str], Route, dict]]:
+        chosen: list[tuple[float, list[str], Route, dict]] = []
+        for cand in candidates:
+            eids = set(cand[2].extra.get("eids", []))
+            if any(jaccard(eids, set(c[2].extra.get("eids", []))) > threshold for c in chosen):
+                continue
+            chosen.append(cand)
+            if len(chosen) >= req.n:
+                break
+        return chosen
+
+    def n_in_window(chosen) -> int:
+        return sum(1 for c in chosen if abs(c[2].distance_m - target_m) / target_m <= 0.10)
+
+    chosen = select(jac)
+    # near home the quiet network is thin, so right-length loops often share their first
+    # and last mile; accept more overlap rather than pad the list with wrong-length loops
+    if n_in_window(chosen) < min(req.n, 3):
+        looser = select(min(jac + 0.2, 0.9))
+        if n_in_window(looser) > n_in_window(chosen):
+            chosen = looser
 
     out = []
     for rank, (s, reasons, route, meta) in enumerate(chosen, start=1):

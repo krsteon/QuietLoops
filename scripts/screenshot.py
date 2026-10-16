@@ -84,6 +84,7 @@ def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
         has_touch=label == "phone",
     )
     page = ctx.new_page()
+    home = httpx.get(base + "/api/config", timeout=5).json()["home"]
     page.goto(base + "/", wait_until="load")
     wait_map(page)
     capture(page, "01-stress-map", label)
@@ -117,7 +118,17 @@ def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
         "window.quietloops.state.vias.forEach(v => v.marker.remove());"
         "window.quietloops.state.vias = []"
     )
-    page.evaluate("window.quietloops.map.jumpTo({center: [-74.335, 40.9944], zoom: 13})")
+    # drop the loop candidate selected above so the "route updates" check below is real
+    # (showRoute is not exported on window.quietloops, so clear state + source directly)
+    page.evaluate(
+        "window.quietloops.state.selected = null;"
+        "window.quietloops.map.getSource('route')"
+        ".setData({type: 'FeatureCollection', features: []})"
+    )
+    page.evaluate(
+        "([lon, lat]) => window.quietloops.map.jumpTo({center: [lon, lat], zoom: 13})",
+        [home["lon"], home["lat"]],
+    )
     page.wait_for_timeout(800)
     mapbox = page.locator("#map").bounding_box()
     w, h = mapbox["width"], mapbox["height"]
@@ -132,14 +143,26 @@ def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
             add_via.first.click()
         page.wait_for_timeout(1500)
     page.wait_for_function("window.quietloops.state.vias.length >= 2", timeout=10_000)
+    # the manual route must be a fresh /route result through every via (home + vias + home,
+    # since "Return home" is on by default), not the loop candidate selected earlier
     page.wait_for_function(
-        "window.quietloops.state.selected && window.quietloops.state.selected.turns", timeout=60_000
+        "(() => { const s = window.quietloops.state;"
+        " return !!s.selected && typeof s.selected.name === 'string'"
+        " && s.selected.name.startsWith('Manual route')"
+        " && Array.isArray(s.selected.snapped)"
+        " && s.selected.snapped.length === s.vias.length + 2; })()",
+        timeout=60_000,
     )
     page.wait_for_timeout(800)
     capture(page, "04-manual-vias", label)
     n_vias = page.evaluate("window.quietloops.state.vias.length")
+    name = page.evaluate("window.quietloops.state.selected.name")
+    n_snapped = page.evaluate("window.quietloops.state.selected.snapped.length")
     dist = page.evaluate("window.quietloops.state.selected.distance_mi")
-    print(f"{label}: manual mode has {n_vias} via-points, route {dist} mi")
+    print(
+        f"{label}: manual mode has {n_vias} via-points, selected {name!r}"
+        f" through {n_snapped} snapped points, route {dist} mi"
+    )
     ctx.close()
 
 
