@@ -1,0 +1,771 @@
+     1	"""Playwright capture: start the server, load the UI at phone and desktop sizes,
+     2	generate a 10-mile loop, select the first candidate, exercise manual via-points,
+     3	and save screenshots to docs/screenshots/.
+     4	
+     5	Run with `make screenshot` (needs `python -m playwright install chromium` once).
+     6	"""
+     7	
+     8	from __future__ import annotations
+     9	
+    10	import os
+    11	import socket
+    12	import subprocess
+    13	import sys
+    14	import time
+    15	from pathlib import Path
+    16	
+    17	import httpx
+    18	from playwright.sync_api import Page, sync_playwright
+    19	
+    20	ROOT = Path(__file__).resolve().parents[1]
+    21	OUT = ROOT / "docs" / "screenshots"
+    22	SIZES = {"phone": (390, 844), "desktop": (1280, 800)}
+    23	
+    24	
+    25	def free_port() -> int:
+    26	    with socket.socket() as s:
+    27	        s.bind(("127.0.0.1", 0))
+    28	        return s.getsockname()[1]
+    29	
+    30	
+    31	def start_server(port: int) -> subprocess.Popen:
+    32	    env = {**os.environ, "QUIETLOOPS_ROOT": str(ROOT)}
+    33	    proc = subprocess.Popen(
+    34	        [
+    35	            sys.executable,
+    36	            "-m",
+    37	            "quietloops.cli",
+    38	            "serve",
+    39	            "--host",
+    40	            "127.0.0.1",
+    41	            "--port",
+    42	            str(port),
+    43	        ],
+    44	        cwd=ROOT,
+    45	        env=env,
+    46	        stdout=subprocess.DEVNULL,
+    47	        stderr=subprocess.STDOUT,
+    48	    )
+    49	    base = f"http://127.0.0.1:{port}"
+    50	    for _ in range(120):
+    51	        try:
+    52	            if httpx.get(base + "/api/config", timeout=5).status_code == 200:
+    53	                return proc
+    54	        except httpx.HTTPError:
+    55	            pass
+    56	        if proc.poll() is not None:
+    57	            raise RuntimeError("server exited early")
+    58	        time.sleep(1)
+    59	    proc.kill()
+    60	    raise RuntimeError("server did not come up")
+    61	
+    62	
+    63	def wait_map(page: Page) -> None:
+    64	    page.wait_for_function("window.quietloops && window.quietloops.map.loaded()", timeout=60_000)
+    65	    page.wait_for_function(
+    66	        "window.quietloops.map.getSource('stress')"
+    67	        " && window.quietloops.map.isSourceLoaded('stress')",
+    68	        timeout=120_000,
+    69	    )
+    70	    page.wait_for_timeout(1500)  # let raster tiles settle
+    71	
+    72	
+    73	def capture(page: Page, name: str, label: str) -> None:
+    74	    path = OUT / f"{name}-{label}.png"
+    75	    page.screenshot(path=str(path), full_page=False)
+    76	    print("saved", path.relative_to(ROOT))
+    77	
+    78	
+    79	def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
+    80	    ctx = browser.new_context(
+    81	        viewport={"width": size[0], "height": size[1]},
+    82	        device_scale_factor=2,
+    83	        is_mobile=label == "phone",
+    84	        has_touch=label == "phone",
+    85	    )
+    86	    page = ctx.new_page()
+    87	    page.goto(base + "/", wait_until="load")
+    88	    wait_map(page)
+    89	    capture(page, "01-stress-map", label)
+    90	
+    91	    # loops: set 10 miles, generate, select first candidate
+    92	    page.evaluate(
+    93	        "document.getElementById('distance').value = 10;"
+    94	        "document.getElementById('distance').dispatchEvent(new Event('input'))"
+    95	    )
+    96	    page.click("#generate")
+    97	    page.wait_for_selector(".cand", timeout=120_000)
+    98	    page.wait_for_function(
+    99	        "document.getElementById('busy').style.display === 'none'", timeout=120_000
+   100	    )
+   101	    page.click(".cand >> nth=0")
+   102	    page.wait_for_timeout(1200)
+   103	    capture(page, "02-loop-candidates", label)
+   104	    page.click("#tab-route")
+   105	    page.wait_for_selector("#route-card", state="visible")
+   106	    # hover the elevation profile so the readout + marker show
+   107	    box = page.locator("#profile").bounding_box()
+   108	    if box:
+   109	        page.mouse.move(box["x"] + box["width"] * 0.4, box["y"] + box["height"] / 2)
+   110	    page.wait_for_timeout(600)
+   111	    capture(page, "03-route-card", label)
+   112	
+   113	    # manual mode: click the map twice -> via-points -> route updates
+   114	    page.click("#tab-manual")
+   115	    page.wait_for_timeout(300)
+   116	    page.evaluate(
+   117	        "window.quietloops.state.vias.forEach(v => v.marker.remove());"
+   118	        "window.quietloops.state.vias = []"
+   119	    )
+   120	    page.evaluate("window.quietloops.map.jumpTo({center: [-74.335, 40.9944], zoom: 13})")
+   121	    page.wait_for_timeout(800)
+   122	    mapbox = page.locator("#map").bounding_box()
+   123	    w, h = mapbox["width"], mapbox["height"]
+   124	    # points to the north-east and north-west of home, inside the visible map area
+   125	    clicks = [(0.62, 0.30), (0.40, 0.25)] if label == "desktop" else [(0.65, 0.25), (0.35, 0.20)]
+   126	    for fx, fy in clicks:
+   127	        page.mouse.click(mapbox["x"] + w * fx, mapbox["y"] + h * fy)
+   128	        page.wait_for_timeout(600)
+   129	        # a click that lands on a road opens the road popup; take its "via-point" action
+   130	        add_via = page.locator(".maplibregl-popup button.add-via")
+   131	        if add_via.count():
+   132	            add_via.first.click()
+   133	        page.wait_for_timeout(1500)
+   134	    page.wait_for_function("window.quietloops.state.vias.length >= 2", timeout=10_000)
+   135	    page.wait_for_function(
+   136	        "window.quietloops.state.selected && window.quietloops.state.selected.turns", timeout=60_000
+   137	    )
+   138	    page.wait_for_timeout(800)
+   139	    capture(page, "04-manual-vias", label)
+   140	    n_vias = page.evaluate("window.quietloops.state.vias.length")
+   141	    dist = page.evaluate("window.quietloops.state.selected.distance_mi")
+   142	    print(f"{label}: manual mode has {n_vias} via-points, route {dist} mi")
+   143	    ctx.close()
+   144	
+   145	
+   146	def main() -> None:
+   147	    OUT.mkdir(parents=True, exist_ok=True)
+   148	    port = free_port()
+   149	    proc = start_server(port)
+   150	    base = f"http://127.0.0.1:{port}"
+   151	    try:
+   152	        with sync_playwright() as p:
+   153	            browser = p.chromium.launch()
+   154	            for label, size in SIZES.items():
+   155	                run_size(browser, base, label, size)
+   156	            browser.close()
+   157	    finally:
+   158	        proc.terminate()
+   159	        try:
+   160	            proc.wait(timeout=10)
+   161	        except subprocess.TimeoutExpired:
+   162	            proc.kill()
+   163	
+   164	
+   165	if __name__ == "__main__":
+   166	    main()
+   167	"""Shared fixtures. Data-backed tests skip when `make build` has not produced the graph."""
+   168	
+   169	import pytest
+   170	
+   171	from quietloops.config import load_lts_rules, load_settings
+   172	
+   173	
+   174	@pytest.fixture(scope="session")
+   175	def settings():
+   176	    return load_settings()
+   177	
+   178	
+   179	@pytest.fixture(scope="session")
+   180	def graph(settings):
+   181	    from quietloops.ingest import load_graph
+   182	
+   183	    if not settings.graph_path.exists():
+   184	        pytest.skip("no built graph (run `make build`)")
+   185	    return load_graph(settings)
+   186	
+   187	
+   188	@pytest.fixture(scope="session")
+   189	def rg(graph, settings):
+   190	    from quietloops.graph import RoutingGraph
+   191	
+   192	    return RoutingGraph(graph, settings, load_lts_rules(settings.root))
+   193	"""FastAPI endpoints through the test client (uses the built graph)."""
+   194	
+   195	import json
+   196	
+   197	import pytest
+   198	from fastapi.testclient import TestClient
+   199	
+   200	
+   201	@pytest.fixture(scope="module")
+   202	def client(rg):
+   203	    from quietloops import api
+   204	
+   205	    api._rg = rg  # reuse the session graph instead of loading the pickle again
+   206	    return TestClient(api.app)
+   207	
+   208	
+   209	@pytest.fixture
+   210	def prefs_file(settings, monkeypatch):
+   211	    """Isolate config/user_prefs.json so tests never persist into the repo copy."""
+   212	    path = settings.user_prefs_path
+   213	    backup = path.read_text(encoding="utf-8") if path.exists() else None
+   214	    yield path
+   215	    if backup is None:
+   216	        if path.exists():
+   217	            path.unlink()
+   218	    else:
+   219	        path.write_text(backup, encoding="utf-8")
+   220	
+   221	
+   222	def test_index_and_static(client):
+   223	    r = client.get("/")
+   224	    assert r.status_code == 200 and "<html" in r.text.lower()
+   225	    assert client.get("/static/app.js").status_code == 200
+   226	
+   227	
+   228	def test_config(client):
+   229	    c = client.get("/api/config").json()
+   230	    assert c["home"]["lat"] == pytest.approx(40.9944)
+   231	    assert c["edges"] > 1000
+   232	
+   233	
+   234	def test_stress_geojson(client):
+   235	    r = client.get("/stress.geojson")
+   236	    assert r.status_code == 200
+   237	    fc = r.json()
+   238	    assert fc["type"] == "FeatureCollection" and len(fc["features"]) > 1000
+   239	    p = fc["features"][0]["properties"]
+   240	    for key in ("eid", "lts", "mult", "name", "class", "maxspeed", "surface", "grade"):
+   241	        assert key in p
+   242	
+   243	
+   244	def test_bans(client):
+   245	    b = client.get("/bans").json()
+   246	    ids = {f["properties"]["id"] for f in b["features"]}
+   247	    assert "hamburg-tpk-bloomingdale-riverdale" in ids and "nj-23-along" in ids
+   248	    for f in b["features"]:
+   249	        assert f["properties"]["matched_edges"] > 0
+   250	        assert f["matched_geometry"]["coordinates"]
+   251	
+   252	
+   253	def test_route_and_gpx(client):
+   254	    body = {"points": [[40.9944, -74.3350], [41.0078, -74.3380]], "close_loop": True}
+   255	    r = client.post("/route", json=body)
+   256	    assert r.status_code == 200, r.text
+   257	    d = r.json()
+   258	    assert d["distance_mi"] > 1
+   259	    assert d["geometry"][0] == d["geometry"][-1]
+   260	    assert "violations" in d and "miles_by_lts" in d and d["turns"]
+   261	    g = client.post("/gpx", json={"route": d, "name": "api test"})
+   262	    assert g.status_code == 200
+   263	    assert g.headers["content-disposition"].endswith('api-test.gpx"')
+   264	    assert "<trk>" in g.text
+   265	
+   266	
+   267	def test_loops_endpoint(client):
+   268	    r = client.post("/loops", json={"distance_mi": 5, "n": 3})
+   269	    assert r.status_code == 200, r.text
+   270	    cands = r.json()["candidates"]
+   271	    assert len(cands) >= 1
+   272	    assert cands[0]["rank"] == 1 and "reasons" in cands[0] and "profile" in cands[0]
+   273	
+   274	
+   275	def test_prefs_roundtrip(client, prefs_file):
+   276	    r = client.post("/prefs", json={"banned": ["1-2"], "preferred": ["3-4"]})
+   277	    assert r.json() == {"banned": ["1-2"], "preferred": ["3-4"]}
+   278	    assert json.loads(prefs_file.read_text(encoding="utf-8"))["banned"] == ["1-2"]
+   279	    r = client.post("/prefs/toggle", json={"eid": "1-2", "action": "prefer"})
+   280	    assert r.json() == {"banned": [], "preferred": ["1-2", "3-4"]}
+   281	    r = client.post("/prefs/toggle", json={"eid": "3-4", "action": "clear"})
+   282	    assert r.json()["preferred"] == ["1-2"]
+   283	    assert client.get("/prefs").json()["preferred"] == ["1-2"]
+   284	    assert client.post("/prefs/toggle", json={"eid": "x", "action": "bogus"}).status_code == 400
+   285	
+   286	
+   287	def test_edge_info(client, rg):
+   288	    eid = str(rg.eid[0])
+   289	    r = client.get(f"/edge/{eid}")
+   290	    assert r.status_code == 200
+   291	    assert r.json()["lts"] in (1, 2, 3, 4)
+   292	    assert client.get("/edge/nope").status_code == 404
+   293	"""Tile computation and gain/grade math (no data needed)."""
+   294	
+   295	import numpy as np
+   296	
+   297	from quietloops.config import bbox_around, load_settings
+   298	from quietloops.elevation import gain_and_grades, tiles_for_bbox
+   299	
+   300	
+   301	def test_home_bbox_needs_two_tiles():
+   302	    s = load_settings()
+   303	    tiles = tiles_for_bbox(*s.bbox(10))
+   304	    assert tiles == ["n41w075", "n42w075"]
+   305	
+   306	
+   307	def test_bbox_around_is_symmetric():
+   308	    minx, miny, maxx, maxy = bbox_around(40.9944, -74.3350, 10)
+   309	    assert abs((maxx + minx) / 2 - (-74.3350)) < 1e-9
+   310	    assert abs((maxy + miny) / 2 - 40.9944) < 1e-9
+   311	    assert 0.28 < maxy - miny < 0.30  # 20 miles of latitude ~ 0.289 deg
+   312	
+   313	
+   314	def test_tiles_cross_boundaries():
+   315	    # bbox spanning two longitudes and two latitudes -> four tiles
+   316	    tiles = tiles_for_bbox(-74.9, 40.9, -73.9, 41.1)
+   317	    assert tiles == ["n41w074", "n41w075", "n42w074", "n42w075"]
+   318	
+   319	
+   320	def test_tiles_single():
+   321	    assert tiles_for_bbox(-74.5, 40.5, -74.4, 40.6) == ["n41w075"]
+   322	
+   323	
+   324	def test_gain_and_grades():
+   325	    d = np.array([0, 100, 200, 300])
+   326	    e = np.array([100, 110, 105, 120])
+   327	    fwd, rev, mx = gain_and_grades(d, e)
+   328	    assert fwd == 25
+   329	    assert rev == 5
+   330	    assert abs(mx - 0.15) < 1e-9
+   331	
+   332	
+   333	def test_gain_handles_nan():
+   334	    d = np.array([0, 100, 200])
+   335	    e = np.array([100, np.nan, 120])
+   336	    fwd, rev, mx = gain_and_grades(d, e)
+   337	    assert fwd == 20 and rev == 0
+   338	"""Reference rides in fixtures/*.gpx must map-match to zero banned-road miles.
+   339	
+   340	This validates the ban geometry, not the generator. Skipped when the folder is empty
+   341	(the rider's ~/Downloads/butler-loops folder was not present on the build machine).
+   342	"""
+   343	
+   344	from pathlib import Path
+   345	
+   346	import pytest
+   347	
+   348	from quietloops.config import project_root
+   349	
+   350	FIXTURES = sorted(Path(project_root(), "fixtures").glob("*.gpx"))
+   351	
+   352	
+   353	@pytest.fixture(scope="module")
+   354	def matcher(rg):
+   355	    from quietloops.gpx import TrackMatcher
+   356	
+   357	    return TrackMatcher(rg)
+   358	
+   359	
+   360	@pytest.mark.skipif(not FIXTURES, reason="no fixtures/*.gpx reference rides present")
+   361	@pytest.mark.parametrize("path", FIXTURES, ids=[p.stem for p in FIXTURES])
+   362	def test_fixture_ride_uses_no_banned_roads(matcher, path):
+   363	    from quietloops.gpx import read_gpx_points
+   364	
+   365	    pts = read_gpx_points(path)
+   366	    assert len(pts) > 10
+   367	    m = matcher.match(pts)
+   368	    assert m["matched_fraction"] > 0.8, f"{path.name}: only {m['matched_fraction']:.0%} matched"
+   369	    assert 5 <= m["matched_miles"] <= 14, m["matched_miles"]
+   370	    assert m["banned_miles"] == 0, f"{path.name} rides banned roads: {m['banned_roads']}"
+   371	
+   372	
+   373	def test_matcher_on_generated_route(matcher, rg):
+   374	    """Sanity check of the matcher itself using a route the router produced."""
+   375	    from quietloops.graph import Prefs
+   376	    from quietloops.routing import route_points
+   377	
+   378	    home = (rg.settings.home_lat, rg.settings.home_lon)
+   379	    r = route_points(rg, [home, (41.0078, -74.3380)], Prefs())
+   380	    pts = [(lat, lon) for lon, lat in r.geometry]
+   381	    m = matcher.match(pts)
+   382	    assert m["matched_fraction"] > 0.95
+   383	    assert abs(m["matched_miles"] - r.distance_mi) / r.distance_mi < 0.25
+   384	"""GPX export round-trips through gpxpy with elevation and turn waypoints."""
+   385	
+   386	import gpxpy
+   387	
+   388	from quietloops.gpx import route_to_gpx, safe_filename, write_gpx
+   389	from quietloops.graph import Prefs
+   390	from quietloops.routing import route_points
+   391	
+   392	
+   393	def test_gpx_roundtrip(rg, tmp_path):
+   394	    home = (rg.settings.home_lat, rg.settings.home_lon)
+   395	    r = route_points(rg, [home, (41.0078, -74.3380), home], Prefs())
+   396	    d = r.to_dict()
+   397	    d["name"] = "Test loop via Bloomingdale"
+   398	    xml = route_to_gpx(d)
+   399	    g = gpxpy.parse(xml)
+   400	    assert g.creator == "QuietLoops"
+   401	    assert len(g.tracks) == 1
+   402	    pts = g.tracks[0].segments[0].points
+   403	    assert len(pts) == len(d["geometry"])
+   404	    assert all(p.elevation is not None for p in pts)
+   405	    assert pts[0].latitude == d["geometry"][0][1]
+   406	    assert len(g.waypoints) == len(d["turns"])
+   407	    assert g.waypoints[0].name == "Start" and g.waypoints[-1].name == "Finish"
+   408	    # length agrees with the router within a few percent
+   409	    assert abs(g.length_2d() - r.distance_m) / r.distance_m < 0.05
+   410	
+   411	    path = write_gpx(d, tmp_path)
+   412	    assert path.name == "Test-loop-via-Bloomingdale.gpx"
+   413	    assert gpxpy.parse(path.read_text(encoding="utf-8")).tracks
+   414	
+   415	
+   416	def test_safe_filename():
+   417	    assert (
+   418	        safe_filename("NE 10.3 mi loop via Kakeout Road") == "NE-10.3-mi-loop-via-Kakeout-Road.gpx"
+   419	    )
+   420	    assert safe_filename("///") == "route.gpx"
+   421	"""Graph structure checks on the built graph: connectivity, home node, ban edges."""
+   422	
+   423	import networkx as nx
+   424	
+   425	from quietloops.config import MILE_M, load_bans
+   426	
+   427	
+   428	def test_home_node_in_largest_component(graph):
+   429	    home = graph.graph["home_node"]
+   430	    assert graph.nodes[home]["routable"]
+   431	    R = nx.Graph()
+   432	    for u, v, _k, d in graph.edges(keys=True, data=True):
+   433	        if d["routable"]:
+   434	            R.add_edge(u, v)
+   435	    largest = max(nx.connected_components(R), key=len)
+   436	    assert home in largest
+   437	    assert len(largest) == graph.graph["main_component_size"]
+   438	
+   439	
+   440	def test_home_node_is_near_home(graph, settings):
+   441	    home = graph.graph["home_node"]
+   442	    n = graph.nodes[home]
+   443	    assert abs(n["y"] - settings.home_lat) < 0.005
+   444	    assert abs(n["x"] - settings.home_lon) < 0.005
+   445	
+   446	
+   447	def test_every_edge_has_core_attributes(graph):
+   448	    for _u, _v, _k, d in graph.edges(keys=True, data=True):
+   449	        assert d["lts"] in (1, 2, 3, 4)
+   450	        assert d["length_m"] > 0
+   451	        assert d["geometry"].geom_type == "LineString"
+   452	        assert d["ban_mult"] in (1.0,) or d["ban_mult"] >= 1000
+   453	        assert isinstance(d["ban_ids"], list)
+   454	        break
+   455	
+   456	
+   457	def test_bans_matched_edges(graph):
+   458	    counts = graph.graph["ban_counts"]
+   459	    for feat in load_bans()["features"]:
+   460	        bid = feat["properties"]["id"]
+   461	        assert counts.get(bid, 0) > 0, f"ban {bid} matched nothing"
+   462	
+   463	
+   464	def test_hamburg_stretch_is_banned_and_routable(graph):
+   465	    """The banned Hamburg Turnpike edges exist, are rideable, and carry the ban multiplier."""
+   466	    hits = [
+   467	        d
+   468	        for _u, _v, _k, d in graph.edges(keys=True, data=True)
+   469	        if "hamburg-tpk-bloomingdale-riverdale" in d["ban_ids"]
+   470	    ]
+   471	    assert len(hits) >= 10
+   472	    miles = sum(d["length_m"] for d in hits) / MILE_M / 2  # both directions
+   473	    assert 1.0 < miles < 5.0, miles
+   474	    assert all(d["ban_mult"] >= 1000 for d in hits)
+   475	    assert any(d["routable"] for d in hits)
+   476	    names = {str(d.get("name")).lower() for d in hits}
+   477	    assert any("hamburg" in n for n in names)
+   478	    assert not any(n.startswith("main street") for n in names)  # Main St is tolerated
+   479	
+   480	
+   481	def test_nj23_banned_by_ref(graph):
+   482	    hits = [
+   483	        d for _u, _v, _k, d in graph.edges(keys=True, data=True) if "nj-23-along" in d["ban_ids"]
+   484	    ]
+   485	    assert len(hits) > 100
+   486	    for d in hits:
+   487	        ref = d.get("ref")
+   488	        refs = ref if isinstance(ref, list) else [ref]
+   489	        assert any("NJ 23" in str(r) for r in refs)
+   490	
+   491	
+   492	def test_trunk_kept_for_display_but_not_routable(graph):
+   493	    trunk = [
+   494	        d for _u, _v, _k, d in graph.edges(keys=True, data=True) if d.get("highway") == "trunk"
+   495	    ]
+   496	    assert trunk, "trunk geometry should be kept for drawing/crossing detection"
+   497	    assert not any(d["routable"] for d in trunk)
+   498	    assert all(d["display_only"] for d in trunk)
+   499	
+   500	
+   501	def test_elevation_present(graph):
+   502	    assert graph.graph["elevation_source"] in ("3dep", "valhalla")
+   503	    home = graph.graph["home_node"]
+   504	    assert 50 < graph.nodes[home]["elev"] < 400  # Butler sits around 150-200 m
+   505	"""Loop generator: candidate count, distance window, bans, out-and-back, speed."""
+   506	
+   507	import time
+   508	
+   509	import pytest
+   510	
+   511	from quietloops.graph import Prefs
+   512	from quietloops.loops import LoopRequest, generate
+   513	
+   514	
+   515	def _within(c: dict, target: float, tol: float = 0.10) -> bool:
+   516	    return abs(c["distance_mi"] - target) <= tol * target
+   517	
+   518	
+   519	@pytest.mark.parametrize("target", [5, 10, 15])
+   520	def test_loops_return_three_candidates_within_ten_percent(rg, target):
+   521	    cands = generate(rg, LoopRequest(distance_mi=target, n=5), Prefs())
+   522	    assert len(cands) >= 3, f"only {len(cands)} candidates for {target} mi"
+   523	    good = [c for c in cands if _within(c, target)]
+   524	    assert len(good) >= 3, [c["distance_mi"] for c in cands]
+   525	    for c in cands:
+   526	        assert c["banned_miles"] == 0, c["violations"]
+   527	        assert c["violations"] == []
+   528	        assert sum(c["miles_by_lts"].values()) == pytest.approx(c["distance_mi"], abs=0.05)
+   529	        assert c["geometry"][0] == c["geometry"][-1]  # starts and ends at home
+   530	        assert c["reasons"] and c["name"]
+   531	
+   532	
+   533	def test_no_candidate_rides_along_nj23(rg):
+   534	    cands = generate(rg, LoopRequest(distance_mi=10, n=5), Prefs())
+   535	    for c in cands:
+   536	        for e in c["eids"]:
+   537	            for idx in rg.eid_to_edges[e]:
+   538	                assert "nj-23-along" not in rg.edge_data(idx)["ban_ids"]
+   539	
+   540	
+   541	def test_ten_mile_loops_under_ten_seconds(rg):
+   542	    t0 = time.time()
+   543	    cands = generate(rg, LoopRequest(distance_mi=10, n=5), Prefs())
+   544	    dt = time.time() - t0
+   545	    assert len(cands) >= 3
+   546	    assert dt < 10, f"took {dt:.1f}s"
+   547	
+   548	
+   549	def test_out_and_back(rg):
+   550	    cands = generate(rg, LoopRequest(distance_mi=8, mode="out_and_back", n=3), Prefs())
+   551	    assert len(cands) >= 1
+   552	    c = cands[0]
+   553	    assert _within(c, 8, 0.15)
+   554	    # the return leg repeats the outbound leg -> about half the distance is repeated
+   555	    assert c["repeated_fraction"] > 0.4
+   556	    assert c["banned_miles"] == 0
+   557	
+   558	
+   559	def test_candidates_are_distinct(rg):
+   560	    cands = generate(rg, LoopRequest(distance_mi=10, n=5), Prefs())
+   561	    sets = [set(c["eids"]) for c in cands]
+   562	    for i in range(len(sets)):
+   563	        for j in range(i + 1, len(sets)):
+   564	            j_sim = len(sets[i] & sets[j]) / len(sets[i] | sets[j])
+   565	            assert j_sim <= rg.settings.loops.get("jaccard_dedupe", 0.6) + 1e-9
+   566	
+   567	
+   568	def test_preferred_bearing_and_must_visit(rg):
+   569	    must = (41.0078, -74.3380)  # Bloomingdale center
+   570	    cands = generate(rg, LoopRequest(distance_mi=10, bearing=0, must_visit=[must], n=3), Prefs())
+   571	    assert cands
+   572	    node = rg.snap(*must)
+   573	    lat, lon = float(rg.lat[node]), float(rg.lon[node])
+   574	    for c in cands:
+   575	        assert any(abs(p[0] - lon) < 1e-5 and abs(p[1] - lat) < 1e-5 for p in c["geometry"])
+   576	"""Routing: bans are reported, via-points are honored in order, stats add up."""
+   577	
+   578	import pytest
+   579	
+   580	from quietloops.config import MILE_M
+   581	from quietloops.graph import Prefs
+   582	from quietloops.routing import route_points
+   583	
+   584	BLOOMINGDALE = (41.0078, -74.3380)
+   585	RIVERDALE = (40.9900, -74.3030)
+   586	
+   587	
+   588	@pytest.fixture(scope="module")
+   589	def prefs():
+   590	    return Prefs()
+   591	
+   592	
+   593	def test_bloomingdale_to_riverdale_avoids_hamburg_when_possible(rg, prefs):
+   594	    r = route_points(rg, [BLOOMINGDALE, RIVERDALE], prefs)
+   595	    assert r is not None
+   596	    assert r.distance_mi > 1.5
+   597	    # the direct road is banned; the quiet router must find another way or report it loudly
+   598	    if r.banned_miles > 0:
+   599	        assert r.violations and any("hamburg" in v["road"].lower() for v in r.violations)
+   600	    else:
+   601	        assert not any("hamburg" in v["road"].lower() for v in r.violations)
+   602	
+   603	
+   604	def test_banned_route_reports_violation(rg, prefs):
+   605	    """Force a route along the banned stretch by routing between two points on it."""
+   606	    hits = [
+   607	        i
+   608	        for i in range(rg.n_edges)
+   609	        if "hamburg-tpk-bloomingdale-riverdale" in rg.edge_data(i)["ban_ids"]
+   610	    ]
+   611	    assert hits
+   612	    # pick the two banned edge endpoints farthest apart
+   613	    best = None
+   614	    for a in hits:
+   615	        for b in hits:
+   616	            d = (rg.xm[rg.eu[a]] - rg.xm[rg.ev[b]]) ** 2 + (rg.ym[rg.eu[a]] - rg.ym[rg.ev[b]]) ** 2
+   617	            if best is None or d > best[0]:
+   618	                best = (d, a, b)
+   619	    _d, a, b = best
+   620	    pa = (float(rg.lat[rg.eu[a]]), float(rg.lon[rg.eu[a]]))
+   621	    pb = (float(rg.lat[rg.ev[b]]), float(rg.lon[rg.ev[b]]))
+   622	    r = route_points(rg, [pa, pb], prefs)
+   623	    assert r is not None
+   624	    d = r.to_dict()
+   625	    # either it found a quiet detour or it reports the violation in red in the UI
+   626	    if d["banned_miles"] > 0:
+   627	        assert d["violations"][0]["ban"] == "hamburg-tpk-bloomingdale-riverdale"
+   628	        assert "Hamburg" in d["violations"][0]["road"]
+   629	
+   630	
+   631	def test_via_points_in_order(rg, prefs):
+   632	    home = (rg.settings.home_lat, rg.settings.home_lon)
+   633	    via1 = (41.0078, -74.3380)  # Bloomingdale
+   634	    via2 = (40.9900, -74.3030)  # Riverdale
+   635	    r = route_points(rg, [home, via1, via2, home], prefs)
+   636	    assert r is not None
+   637	    assert len(r.legs) == 3 and all(n > 0 for n in r.legs)
+   638	    # the snapped via nodes appear in the node sequence in the requested order
+   639	    snapped = [rg.snap(*p) for p in (via1, via2)]
+   640	    i1 = r.nodes.index(snapped[0])
+   641	    i2 = r.nodes.index(snapped[1], i1)
+   642	    assert i1 < i2
+   643	    assert r.nodes[0] == r.nodes[-1] == rg.home
+   644	
+   645	
+   646	def test_stats_consistency(rg, prefs):
+   647	    home = (rg.settings.home_lat, rg.settings.home_lon)
+   648	    r = route_points(rg, [home, (41.0078, -74.3380)], prefs)
+   649	    d = r.to_dict()
+   650	    assert abs(sum(d["miles_by_lts"].values()) - d["distance_mi"]) < 0.05
+   651	    assert d["profile"][-1][0] == pytest.approx(r.distance_m, rel=0.02)
+   652	    assert len(d["geometry"]) == len(d["profile"])
+   653	    assert d["turns"][0]["type"] == "start" and d["turns"][-1]["type"] == "finish"
+   654	    assert d["turns"][-1]["at_mi"] == pytest.approx(d["distance_mi"], abs=0.02)
+   655	    assert all(
+   656	        t["distance_mi"] * MILE_M >= 30 or t["type"] in ("start", "finish") for t in d["turns"]
+   657	    )
+   658	
+   659	
+   660	def test_user_ban_changes_route(rg):
+   661	    home = (rg.settings.home_lat, rg.settings.home_lon)
+   662	    dest = (41.0078, -74.3380)
+   663	    base = route_points(rg, [home, dest], Prefs())
+   664	    # ban the longest road segment of the base route and re-route
+   665	    longest = max(base.edges, key=lambda e: rg.length[e])
+   666	    eid = str(rg.eid[longest])
+   667	    alt = route_points(rg, [home, dest], Prefs(banned_eids={eid}))
+   668	    assert alt is not None
+   669	    if eid in alt.extra["eids"]:
+   670	        assert alt.violations and alt.violations[0]["ban"] == "user"
+   671	    else:
+   672	        assert alt.edges != base.edges
+   673	
+   674	
+   675	def test_stress_cap_reduces_high_lts_miles(rg):
+   676	    home = (rg.settings.home_lat, rg.settings.home_lon)
+   677	    dest = (40.9900, -74.3030)
+   678	    loose = route_points(rg, [home, dest], Prefs(stress_cap=4))
+   679	    strict = route_points(rg, [home, dest], Prefs(stress_cap=2))
+   680	    high_loose = loose.miles_by_lts[3] + loose.miles_by_lts[4]
+   681	    high_strict = strict.miles_by_lts[3] + strict.miles_by_lts[4]
+   682	    assert high_strict <= high_loose + 1e-6
+   683	"""LTS rule table on synthetic edges (no data needed)."""
+   684	
+   685	import pytest
+   686	
+   687	from quietloops.config import load_lts_rules
+   688	from quietloops.stress import (
+   689	    classify_lts,
+   690	    is_display_only,
+   691	    is_routable,
+   692	    lts_multiplier,
+   693	    parse_lanes,
+   694	    parse_maxspeed,
+   695	)
+   696	
+   697	
+   698	@pytest.fixture(scope="module")
+   699	def rules():
+   700	    return load_lts_rules()
+   701	
+   702	
+   703	CASES = [
+   704	    # (tags, expected LTS)
+   705	    ({"highway": "cycleway"}, 1),
+   706	    ({"highway": "path", "bicycle": "designated"}, 1),
+   707	    ({"highway": "residential"}, 1),  # default 25 mph
+   708	    ({"highway": "residential", "maxspeed": "25 mph"}, 1),
+   709	    ({"highway": "residential", "maxspeed": "30 mph"}, 2),
+   710	    ({"highway": "residential", "maxspeed": "35 mph"}, 3),
+   711	    ({"highway": "unclassified"}, 2),  # default 30 mph
+   712	    ({"highway": "tertiary"}, 3),  # default 35, 2 lanes, no shoulder
+   713	    ({"highway": "tertiary", "maxspeed": "35 mph", "lanes": "2"}, 3),
+   714	    ({"highway": "tertiary", "maxspeed": "35 mph", "shoulder": "yes"}, 2),
+   715	    ({"highway": "tertiary", "maxspeed": "25 mph"}, 2),
+   716	    ({"highway": "tertiary", "cycleway": "lane"}, 2),
+   717	    ({"highway": "tertiary", "lanes": "4"}, 4),
+   718	    ({"highway": "tertiary", "maxspeed": "45 mph"}, 4),
+   719	    ({"highway": "secondary"}, 4),  # default 40 mph
+   720	    ({"highway": "secondary", "maxspeed": "30 mph", "lanes": "2"}, 3),
+   721	    ({"highway": "secondary", "maxspeed": "45 mph"}, 4),
+   722	    ({"highway": "primary"}, 4),
+   723	    ({"highway": "primary", "lanes": "4", "maxspeed": "35 mph"}, 4),
+   724	    ({"highway": "secondary", "cycleway": "track"}, 1),
+   725	    ({"highway": "residential", "surface": "gravel"}, 2),  # unpaved bump
+   726	    ({"highway": "living_street"}, 1),
+   727	    ({"highway": "service"}, 1),
+   728	]
+   729	
+   730	
+   731	@pytest.mark.parametrize("tags,expected", CASES)
+   732	def test_lts_table(rules, tags, expected):
+   733	    lts, rule = classify_lts(tags, rules)
+   734	    assert lts == expected, f"{tags} -> {lts} via {rule!r}, expected {expected}"
+   735	
+   736	
+   737	def test_parse_maxspeed():
+   738	    assert parse_maxspeed("25 mph") == 25
+   739	    assert parse_maxspeed("40") == 40
+   740	    assert parse_maxspeed(["30 mph", "35 mph"]) == 30
+   741	    assert abs(parse_maxspeed("50 km/h") - 31.07) < 0.01
+   742	    assert parse_maxspeed(None) is None
+   743	    assert parse_maxspeed(float("nan")) is None
+   744	    assert parse_maxspeed("signals") is None
+   745	
+   746	
+   747	def test_parse_lanes():
+   748	    assert parse_lanes("2") == 2
+   749	    assert parse_lanes("3;4") == 3
+   750	    assert parse_lanes(None) is None
+   751	
+   752	
+   753	def test_multipliers(rules):
+   754	    assert lts_multiplier(1, rules) == 1.0
+   755	    assert lts_multiplier(2, rules) == pytest.approx(1.15)
+   756	    assert lts_multiplier(3, rules) == pytest.approx(2.5)
+   757	    assert lts_multiplier(4, rules) == pytest.approx(6.0)
+   758	    assert rules["multipliers"]["ban"] >= 1000
+   759	
+   760	
+   761	def test_routable(rules):
+   762	    assert is_routable({"highway": "residential"}, rules)
+   763	    assert not is_routable({"highway": "residential", "bicycle": "no"}, rules)
+   764	    assert not is_routable({"highway": "motorway"}, rules)
+   765	    assert not is_routable({"highway": "trunk"}, rules)
+   766	    assert is_display_only({"highway": "trunk"}, rules)
+   767	    assert not is_routable({"highway": "footway"}, rules)
+   768	    assert is_routable({"highway": "footway", "bicycle": "yes"}, rules)
+   769	    assert not is_routable({"highway": "service", "service": "driveway"}, rules)
+   770	    assert is_routable({"highway": "service"}, rules)
+   771	    assert not is_routable({"highway": "residential", "access": "private"}, rules)

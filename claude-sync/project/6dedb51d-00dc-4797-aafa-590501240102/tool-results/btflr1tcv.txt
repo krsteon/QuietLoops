@@ -1,0 +1,620 @@
+     1	<!doctype html>
+     2	<html lang="en">
+     3	<head>
+     4	<meta charset="utf-8">
+     5	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+     6	<meta name="apple-mobile-web-app-capable" content="yes">
+     7	<title>QuietLoops</title>
+     8	<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+     9	<style>
+    10	  :root {
+    11	    --lts1: #2e9e5b; --lts2: #b5c400; --lts3: #f28c1e; --lts4: #d6322b;
+    12	    --bg: #ffffff; --fg: #1d1d1f; --muted: #6b6b70; --line: #e4e4e8; --accent: #1a73e8;
+    13	    --danger: #c62828; --panel-w: 400px; --sheet-h: 46vh;
+    14	  }
+    15	  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    16	  html, body { margin: 0; height: 100%; font: 15px/1.35 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; color: var(--fg); background: var(--bg); overflow: hidden; }
+    17	  #map { position: absolute; inset: 0; }
+    18	  button, select, input { font: inherit; }
+    19	  button { min-height: 44px; border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 0 14px; cursor: pointer; }
+    20	  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; width: 100%; }
+    21	  button.small { min-height: 36px; padding: 0 10px; font-size: 13px; }
+    22	  button:disabled { opacity: .5; cursor: default; }
+    23	  .row { display: flex; gap: 8px; align-items: center; }
+    24	  .row > * { flex: 1; }
+    25	  label.field { display: block; margin: 10px 0 4px; font-size: 13px; color: var(--muted); }
+    26	  label.field b { color: var(--fg); float: right; }
+    27	  input[type=range] { width: 100%; height: 44px; margin: 0; }
+    28	  select { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 0 10px; }
+    29	  .seg { display: flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+    30	  .seg button { flex: 1; border: 0; border-radius: 0; min-height: 40px; }
+    31	  .seg button.on { background: var(--accent); color: #fff; }
+    32	
+    33	  /* panel: bottom sheet on phones, left column on wide screens */
+    34	  #panel { position: absolute; left: 0; right: 0; bottom: 0; height: var(--sheet-h); background: var(--bg); border-radius: 16px 16px 0 0; box-shadow: 0 -4px 24px rgba(0,0,0,.18); display: flex; flex-direction: column; z-index: 5; transition: height .2s ease; }
+    35	  #panel.collapsed { height: 64px; }
+    36	  #handle { height: 22px; display: flex; justify-content: center; align-items: center; cursor: pointer; flex: none; }
+    37	  #handle span { width: 44px; height: 5px; border-radius: 3px; background: #c9c9cf; }
+    38	  #tabs { display: flex; gap: 6px; padding: 0 12px 8px; flex: none; }
+    39	  #tabs button { flex: 1; min-height: 36px; border-radius: 8px; }
+    40	  #tabs button.on { background: #e8f0fe; color: var(--accent); border-color: #c6dafc; font-weight: 600; }
+    41	  #content { overflow-y: auto; padding: 0 14px 20px; flex: 1; -webkit-overflow-scrolling: touch; }
+    42	  .tab { display: none; }
+    43	  .tab.on { display: block; }
+    44	  h3 { font-size: 15px; margin: 14px 0 6px; }
+    45	  .hint { color: var(--muted); font-size: 13px; margin: 6px 0; }
+    46	
+    47	  .cand { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 8px 0; cursor: pointer; }
+    48	  .cand.on { border-color: var(--accent); box-shadow: 0 0 0 2px #c6dafc inset; }
+    49	  .cand .title { font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
+    50	  .cand .stats { font-size: 13px; color: var(--muted); margin-top: 2px; }
+    51	  .ltsbar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; margin: 6px 0 4px; background: #eee; }
+    52	  .ltsbar i { display: block; height: 100%; }
+    53	  .ltsnums { display: flex; gap: 10px; font-size: 12px; }
+    54	  .ltsnums span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+    55	  .ltsnums .l1::before { background: var(--lts1); } .ltsnums .l2::before { background: var(--lts2); }
+    56	  .ltsnums .l3::before { background: var(--lts3); } .ltsnums .l4::before { background: var(--lts4); }
+    57	  .viol { color: var(--danger); font-weight: 600; font-size: 13px; margin-top: 4px; }
+    58	  .mini { width: 100%; height: 36px; display: block; margin-top: 4px; }
+    59	  .reasons { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    60	
+    61	  #route-card { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; }
+    62	  #route-card .big { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; text-align: center; margin: 6px 0; }
+    63	  #route-card .big div { background: #f5f5f7; border-radius: 10px; padding: 8px 4px; }
+    64	  #route-card .big b { display: block; font-size: 18px; }
+    65	  #route-card .big small { color: var(--muted); font-size: 11px; }
+    66	  #profile { width: 100%; height: 110px; display: block; touch-action: none; }
+    67	  #turns { list-style: none; margin: 0; padding: 0; font-size: 13px; max-height: 240px; overflow: auto; }
+    68	  #turns li { display: flex; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+    69	  #turns li .at { color: var(--muted); width: 56px; flex: none; }
+    70	  #turns li .dir { width: 76px; flex: none; font-weight: 600; }
+    71	  details summary { cursor: pointer; font-weight: 600; margin: 8px 0 4px; }
+    72	
+    73	  #legend { position: absolute; top: 10px; right: 10px; background: rgba(255,255,255,.93); border-radius: 10px; padding: 6px 10px; font-size: 12px; z-index: 4; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
+    74	  #legend span { display: inline-flex; align-items: center; margin-right: 8px; }
+    75	  #legend i { width: 14px; height: 4px; display: inline-block; margin-right: 4px; border-radius: 2px; }
+    76	  #legend .ban { background: repeating-linear-gradient(45deg, #d6322b 0 3px, #fff 3px 5px); height: 6px; }
+    77	  #title { position: absolute; top: 10px; left: 10px; z-index: 4; background: rgba(255,255,255,.93); border-radius: 10px; padding: 6px 10px; font-weight: 700; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
+    78	  #title small { font-weight: 400; color: var(--muted); }
+    79	  #toast { position: absolute; left: 50%; top: 56px; transform: translateX(-50%); background: #323232; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px; z-index: 6; display: none; max-width: 90vw; }
+    80	  #busy { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); background: rgba(255,255,255,.95); padding: 12px 18px; border-radius: 12px; z-index: 6; display: none; box-shadow: 0 2px 12px rgba(0,0,0,.25); font-weight: 600; }
+    81	
+    82	  .maplibregl-popup-content { padding: 10px 12px; border-radius: 10px; font-size: 13px; }
+    83	  .popup-actions { display: flex; gap: 6px; margin-top: 8px; }
+    84	  .popup-actions button { flex: 1; min-height: 36px; padding: 0 8px; font-size: 13px; }
+    85	  .via-marker { width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); cursor: grab; }
+    86	  .home-marker { width: 22px; height: 22px; border-radius: 50%; background: #111; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+    87	  .hover-marker { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 3px solid var(--accent); }
+    88	
+    89	  @media (max-width: 899px) {
+    90	    #legend { top: 50px; left: 10px; right: auto; padding: 4px 8px; font-size: 11px; }
+    91	    #legend span { margin-right: 6px; }
+    92	  }
+    93	  @media (min-width: 900px) {
+    94	    #panel { top: 0; bottom: 0; right: auto; width: var(--panel-w); height: auto !important; border-radius: 0; box-shadow: 4px 0 24px rgba(0,0,0,.15); }
+    95	    #panel.collapsed { height: auto; }
+    96	    #handle { display: none; }
+    97	    #tabs { padding-top: 12px; }
+    98	    #map { left: var(--panel-w); }
+    99	    #title { left: calc(var(--panel-w) + 10px); }
+   100	  }
+   101	</style>
+   102	</head>
+   103	<body>
+   104	<div id="map"></div>
+   105	<div id="title">QuietLoops <small id="subtitle">loading…</small></div>
+   106	<div id="legend">
+   107	  <span><i style="background:var(--lts1)"></i>LTS 1</span>
+   108	  <span><i style="background:var(--lts2)"></i>LTS 2</span>
+   109	  <span><i style="background:var(--lts3)"></i>LTS 3</span>
+   110	  <span><i style="background:var(--lts4)"></i>LTS 4</span>
+   111	  <span><i class="ban"></i>banned</span>
+   112	</div>
+   113	<div id="toast"></div>
+   114	<div id="busy">Working…</div>
+   115	
+   116	<div id="panel">
+   117	  <div id="handle"><span></span></div>
+   118	  <div id="tabs">
+   119	    <button id="tab-loops" class="on" data-tab="loops">Loops</button>
+   120	    <button id="tab-manual" data-tab="manual">Manual</button>
+   121	    <button id="tab-route" data-tab="route">Route</button>
+   122	  </div>
+   123	  <div id="content">
+   124	    <section id="loops" class="tab on">
+   125	      <label class="field">Distance <b><span id="distance-val">10</span> mi</b></label>
+   126	      <input id="distance" type="range" min="3" max="30" step="1" value="10">
+   127	      <label class="field">Hill tolerance <b id="hills-val">medium</b></label>
+   128	      <input id="hills" type="range" min="0" max="1" step="0.1" value="0.5">
+   129	      <label class="field">Stress cap (max comfortable LTS)</label>
+   130	      <div class="seg" id="cap">
+   131	        <button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="on">4</button>
+   132	      </div>
+   133	      <label class="field">Shape</label>
+   134	      <div class="seg" id="mode">
+   135	        <button data-v="loop" class="on">Loop</button><button data-v="out_and_back">Out-and-back</button>
+   136	      </div>
+   137	      <label class="field">Direction</label>
+   138	      <select id="bearing">
+   139	        <option value="">Any direction</option>
+   140	        <option value="0">North</option><option value="45">North-east</option>
+   141	        <option value="90">East</option><option value="135">South-east</option>
+   142	        <option value="180">South</option><option value="225">South-west</option>
+   143	        <option value="270">West</option><option value="315">North-west</option>
+   144	      </select>
+   145	      <div style="height:10px"></div>
+   146	      <button id="generate" class="primary">Generate loops</button>
+   147	      <div id="candidates"></div>
+   148	    </section>
+   149	
+   150	    <section id="manual" class="tab">
+   151	      <p class="hint">Tap the map to add via-points in order; the route goes home → points on quiet roads. Drag a marker to move it; long-press (or right-click) a marker to delete it. Tap a road to ban or prefer it.</p>
+   152	      <div class="row">
+   153	        <button id="close-loop" class="small on-toggle">Return home: on</button>
+   154	        <button id="clear-vias" class="small">Clear points</button>
+   155	      </div>
+   156	      <div id="via-list" class="hint"></div>
+   157	      <div id="prefs-summary" class="hint"></div>
+   158	    </section>
+   159	
+   160	    <section id="route" class="tab">
+   161	      <p id="route-empty" class="hint">No route yet. Generate loops or add via-points in Manual mode.</p>
+   162	      <div id="route-card" style="display:none">
+   163	        <div class="title" style="font-weight:600" id="route-name"></div>
+   164	        <div class="big">
+   165	          <div><b id="r-dist">–</b><small>miles</small></div>
+   166	          <div><b id="r-gain">–</b><small>ft gain</small></div>
+   167	          <div><b id="r-grade">–</b><small>max grade</small></div>
+   168	        </div>
+   169	        <div class="ltsbar" id="r-ltsbar"></div>
+   170	        <div class="ltsnums" id="r-ltsnums"></div>
+   171	        <div id="r-viol" class="viol"></div>
+   172	        <div id="r-extra" class="hint"></div>
+   173	        <svg id="profile" viewBox="0 0 400 110" preserveAspectRatio="none"></svg>
+   174	        <div class="hint" id="profile-readout">Hover the profile for distance and elevation</div>
+   175	        <div class="row" style="margin:8px 0">
+   176	          <button id="export-gpx" class="small">Export GPX</button>
+   177	          <button id="fit-route" class="small">Zoom to route</button>
+   178	        </div>
+   179	        <details open><summary id="turns-summary">Turns</summary><ol id="turns"></ol></details>
+   180	      </div>
+   181	    </section>
+   182	  </div>
+   183	</div>
+   184	
+   185	<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+   186	<script src="/static/app.js"></script>
+   187	</body>
+   188	</html>
+   189	/* QuietLoops frontend: MapLibre map + loop panel + manual via-points + route card. */
+   190	(function () {
+   191	  "use strict";
+   192	
+   193	  const LTS_COLORS = { 1: "#2e9e5b", 2: "#b5c400", 3: "#f28c1e", 4: "#d6322b" };
+   194	  const $ = (id) => document.getElementById(id);
+   195	  const state = {
+   196	    config: null,
+   197	    prefs: { hill_tolerance: 0.5, stress_cap: 4 },
+   198	    mode: "loop",
+   199	    candidates: [],
+   200	    selected: null,       // route dict currently drawn
+   201	    vias: [],             // [{lat, lon, marker}]
+   202	    closeLoop: true,
+   203	    userPrefs: { banned: [], preferred: [] },
+   204	    hoverMarker: null,
+   205	    busy: 0,
+   206	  };
+   207	
+   208	  // ---------- helpers ----------
+   209	  function toast(msg, ms) {
+   210	    const t = $("toast");
+   211	    t.textContent = msg;
+   212	    t.style.display = "block";
+   213	    clearTimeout(t._timer);
+   214	    t._timer = setTimeout(() => (t.style.display = "none"), ms || 2600);
+   215	  }
+   216	  function busy(on, label) {
+   217	    state.busy += on ? 1 : -1;
+   218	    const b = $("busy");
+   219	    b.textContent = label || "Working…";
+   220	    b.style.display = state.busy > 0 ? "block" : "none";
+   221	  }
+   222	  async function api(path, body) {
+   223	    const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+   224	    const r = await fetch(path, opts);
+   225	    if (!r.ok) {
+   226	      let msg = r.statusText;
+   227	      try { msg = (await r.json()).detail || msg; } catch (e) { /* ignore */ }
+   228	      throw new Error(msg);
+   229	    }
+   230	    return r;
+   231	  }
+   232	  function fmtHills(v) {
+   233	    v = parseFloat(v);
+   234	    return v <= 0.2 ? "avoid climbs" : v < 0.5 ? "gentle" : v < 0.8 ? "medium" : v < 1 ? "hilly ok" : "climbs are free";
+   235	  }
+   236	  function showTab(name) {
+   237	    document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+   238	    document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("on", s.id === name));
+   239	    $("panel").classList.remove("collapsed");
+   240	    $("content").scrollTop = 0;
+   241	  }
+   242	
+   243	  // ---------- map ----------
+   244	  const map = new maplibregl.Map({
+   245	    container: "map",
+   246	    style: {
+   247	      version: 8,
+   248	      sources: {
+   249	        osm: {
+   250	          type: "raster",
+   251	          tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+   252	          tileSize: 256,
+   253	          attribution: "© OpenStreetMap contributors",
+   254	          maxzoom: 19,
+   255	        },
+   256	      },
+   257	      layers: [{ id: "osm", type: "raster", source: "osm", paint: { "raster-saturation": -0.6, "raster-opacity": 0.85 } }],
+   258	    },
+   259	    center: [-74.335, 40.9944],
+   260	    zoom: 12.5,
+   261	    attributionControl: { compact: true },
+   262	  });
+   263	  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+   264	  map.addControl(new maplibregl.GeolocateControl({ trackUserLocation: false }), "top-right");
+   265	
+   266	  const empty = { type: "FeatureCollection", features: [] };
+   267	
+   268	  map.on("load", async () => {
+   269	    map.addSource("stress", { type: "geojson", data: "/stress.geojson" });
+   270	    map.addSource("bans", { type: "geojson", data: empty });
+   271	    map.addSource("route", { type: "geojson", data: empty });
+   272	    map.addSource("userprefs", { type: "geojson", data: empty });
+   273	
+   274	    map.addLayer({
+   275	      id: "stress-line", type: "line", source: "stress",
+   276	      layout: { "line-cap": "round", "line-join": "round" },
+   277	      paint: {
+   278	        "line-color": ["match", ["get", "lts"], 1, LTS_COLORS[1], 2, LTS_COLORS[2], 3, LTS_COLORS[3], 4, LTS_COLORS[4], "#999"],
+   279	        "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.8, 13, 2.2, 16, 5],
+   280	        "line-opacity": ["case", ["get", "routable"], 0.85, 0.35],
+   281	      },
+   282	    });
+   283	    // bans: wide translucent red + dashed dark red on top = hatched look
+   284	    map.addLayer({ id: "ban-glow", type: "line", source: "bans", paint: { "line-color": "#d6322b", "line-width": 9, "line-opacity": 0.28 } });
+   285	    map.addLayer({ id: "ban-dash", type: "line", source: "bans", paint: { "line-color": "#8e0000", "line-width": 3, "line-dasharray": [1.2, 1.2] } });
+   286	    // user bans/preferences
+   287	    map.addLayer({
+   288	      id: "userprefs-line", type: "line", source: "userprefs",
+   289	      paint: { "line-color": ["match", ["get", "kind"], "banned", "#8e0000", "#1a73e8"], "line-width": 7, "line-opacity": 0.45, "line-dasharray": [0.6, 1.2] },
+   290	    });
+   291	    // route
+   292	    map.addLayer({ id: "route-casing", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#fff", "line-width": 9 } });
+   293	    map.addLayer({ id: "route-line", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#1a73e8", "line-width": 5 } });
+   294	
+   295	    await loadConfig();
+   296	    await loadBans();
+   297	    map.on("click", "stress-line", onRoadClick);
+   298	    map.on("mouseenter", "stress-line", () => (map.getCanvas().style.cursor = "pointer"));
+   299	    map.on("mouseleave", "stress-line", () => (map.getCanvas().style.cursor = ""));
+   300	    map.on("click", onMapClick);
+   301	  });
+   302	
+   303	  async function loadConfig() {
+   304	    try {
+   305	      state.config = await (await api("/api/config")).json();
+   306	      state.userPrefs = state.config.user_prefs || state.userPrefs;
+   307	      const h = state.config.home;
+   308	      const el = document.createElement("div");
+   309	      el.className = "home-marker";
+   310	      el.title = h.name;
+   311	      new maplibregl.Marker({ element: el }).setLngLat([h.lon, h.lat]).addTo(map);
+   312	      $("subtitle").textContent = `${state.config.radius_miles} mi around ${h.name}`;
+   313	      renderPrefsSummary();
+   314	      drawUserPrefs();
+   315	    } catch (e) {
+   316	      $("subtitle").textContent = "no graph built yet";
+   317	      toast("Server has no graph: run `make build`.", 6000);
+   318	    }
+   319	  }
+   320	
+   321	  async function loadBans() {
+   322	    try {
+   323	      const data = await (await api("/bans")).json();
+   324	      const features = data.features.map((f) => ({ type: "Feature", properties: { id: f.properties.id, name: f.properties.name }, geometry: f.matched_geometry }));
+   325	      map.getSource("bans").setData({ type: "FeatureCollection", features });
+   326	    } catch (e) { /* bans are optional for the map */ }
+   327	  }
+   328	
+   329	  function drawUserPrefs() {
+   330	    // highlight banned / preferred roads using the stress layer geometry
+   331	    const src = map.getSource("stress");
+   332	    if (!src || !src._data || typeof src._data === "string") {
+   333	      // source still loading from URL; fetch once and cache
+   334	      fetch("/stress.geojson").then((r) => r.json()).then((fc) => { state.stress = fc; drawUserPrefs(); });
+   335	      return;
+   336	    }
+   337	    const fc = state.stress || src._data;
+   338	    if (!fc.features) return;
+   339	    const b = new Set(state.userPrefs.banned), p = new Set(state.userPrefs.preferred);
+   340	    const features = fc.features.filter((f) => b.has(f.properties.eid) || p.has(f.properties.eid))
+   341	      .map((f) => ({ type: "Feature", geometry: f.geometry, properties: { kind: b.has(f.properties.eid) ? "banned" : "preferred" } }));
+   342	    map.getSource("userprefs").setData({ type: "FeatureCollection", features });
+   343	  }
+   344	
+   345	  // ---------- loops tab ----------
+   346	  $("distance").addEventListener("input", (e) => ($("distance-val").textContent = e.target.value));
+   347	  $("hills").addEventListener("input", (e) => ($("hills-val").textContent = fmtHills(e.target.value)));
+   348	  $("hills-val").textContent = fmtHills($("hills").value);
+   349	  document.querySelectorAll("#cap button").forEach((b) => b.addEventListener("click", () => {
+   350	    document.querySelectorAll("#cap button").forEach((x) => x.classList.toggle("on", x === b));
+   351	    state.prefs.stress_cap = parseInt(b.dataset.v, 10);
+   352	    if (state.vias.length) rerouteManual();
+   353	  }));
+   354	  document.querySelectorAll("#mode button").forEach((b) => b.addEventListener("click", () => {
+   355	    document.querySelectorAll("#mode button").forEach((x) => x.classList.toggle("on", x === b));
+   356	    state.mode = b.dataset.v;
+   357	  }));
+   358	  document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+   359	  $("handle").addEventListener("click", () => $("panel").classList.toggle("collapsed"));
+   360	
+   361	  $("generate").addEventListener("click", generateLoops);
+   362	
+   363	  async function generateLoops() {
+   364	    const body = {
+   365	      distance_mi: parseFloat($("distance").value),
+   366	      hill_tolerance: parseFloat($("hills").value),
+   367	      stress_cap: state.prefs.stress_cap,
+   368	      mode: state.mode,
+   369	      bearing: $("bearing").value === "" ? null : parseFloat($("bearing").value),
+   370	      n: 5,
+   371	      prefs: currentPrefs(),
+   372	    };
+   373	    $("generate").disabled = true;
+   374	    busy(true, "Searching quiet loops…");
+   375	    try {
+   376	      const data = await (await api("/loops", body)).json();
+   377	      state.candidates = data.candidates;
+   378	      renderCandidates();
+   379	      if (state.candidates.length) selectCandidate(0);
+   380	      else toast("No loops found; try another distance or direction.");
+   381	    } catch (e) {
+   382	      toast("Loop search failed: " + e.message, 5000);
+   383	    } finally {
+   384	      busy(false);
+   385	      $("generate").disabled = false;
+   386	    }
+   387	  }
+   388	
+   389	  function currentPrefs() {
+   390	    return {
+   391	      hill_tolerance: parseFloat($("hills").value),
+   392	      stress_cap: state.prefs.stress_cap,
+   393	    };
+   394	  }
+   395	
+   396	  function ltsBar(m) {
+   397	    const total = Object.values(m).reduce((a, b) => a + b, 0) || 1;
+   398	    return `<div class="ltsbar">${[1, 2, 3, 4].map((c) => `<i style="width:${(100 * (m[c] || 0)) / total}%;background:${LTS_COLORS[c]}"></i>`).join("")}</div>`;
+   399	  }
+   400	  function ltsNums(m) {
+   401	    return `<div class="ltsnums">${[1, 2, 3, 4].map((c) => `<span class="l${c}">${(m[c] || 0).toFixed(1)} mi</span>`).join("")}</div>`;
+   402	  }
+   403	  function miniProfile(profile) {
+   404	    if (!profile || profile.length < 2) return "";
+   405	    const xs = profile.map((p) => p[0]), ys = profile.map((p) => p[1]);
+   406	    const x0 = 0, x1 = Math.max(...xs) || 1, y0 = Math.min(...ys), y1 = Math.max(...ys);
+   407	    const W = 300, H = 36;
+   408	    const pts = profile.map((p) => `${((p[0] - x0) / (x1 - x0)) * W},${H - ((p[1] - y0) / ((y1 - y0) || 1)) * (H - 4) - 2}`);
+   409	    return `<svg class="mini" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><path d="M0,${H} L${pts.join(" L")} L${W},${H} Z" fill="#dbe7fb"/><path d="M${pts.join(" L")}" fill="none" stroke="#1a73e8" stroke-width="1.5"/></svg>`;
+   410	  }
+   411	
+   412	  function renderCandidates() {
+   413	    const box = $("candidates");
+   414	    box.innerHTML = "";
+   415	    state.candidates.forEach((c, i) => {
+   416	      const div = document.createElement("div");
+   417	      div.className = "cand";
+   418	      div.dataset.index = i;
+   419	      const viol = c.violations.length ? `<div class="viol">⚠ ${c.violations.map((v) => `${v.road} ${v.miles} mi`).join(", ")}</div>` : "";
+   420	      div.innerHTML = `
+   421	        <div class="title"><span>#${c.rank} ${c.name}</span><span>${c.distance_mi.toFixed(1)} mi</span></div>
+   422	        <div class="stats">${c.gain_ft} ft gain · max ${c.max_grade_pct}% · ${c.turn_count} turns · ${c.crossings} crossings</div>
+   423	        ${ltsBar(c.miles_by_lts)}${ltsNums(c.miles_by_lts)}${viol}${miniProfile(c.profile)}
+   424	        <div class="reasons">${c.reasons.join(" · ")}</div>`;
+   425	      div.addEventListener("click", () => selectCandidate(i));
+   426	      box.appendChild(div);
+   427	    });
+   428	  }
+   429	
+   430	  function selectCandidate(i) {
+   431	    document.querySelectorAll(".cand").forEach((d) => d.classList.toggle("on", parseInt(d.dataset.index, 10) === i));
+   432	    showRoute(state.candidates[i], { fit: true });
+   433	  }
+   434	
+   435	  // ---------- route drawing + card ----------
+   436	  function showRoute(route, opts) {
+   437	    state.selected = route;
+   438	    const fc = route ? { type: "FeatureCollection", features: [{ type: "Feature", geometry: { type: "LineString", coordinates: route.geometry }, properties: {} }] } : empty;
+   439	    map.getSource("route").setData(fc);
+   440	    renderRouteCard(route);
+   441	    if (route && opts && opts.fit) fitRoute(route);
+   442	  }
+   443	  function fitRoute(route) {
+   444	    const b = route.geometry.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(route.geometry[0], route.geometry[0]));
+   445	    const wide = window.innerWidth >= 900;
+   446	    map.fitBounds(b, { padding: wide ? 60 : { top: 70, bottom: window.innerHeight * 0.48, left: 30, right: 30 }, duration: 500 });
+   447	  }
+   448	
+   449	  function renderRouteCard(r) {
+   450	    $("route-empty").style.display = r ? "none" : "block";
+   451	    $("route-card").style.display = r ? "block" : "none";
+   452	    if (!r) return;
+   453	    $("route-name").textContent = r.name || "Route";
+   454	    $("r-dist").textContent = r.distance_mi.toFixed(1);
+   455	    $("r-gain").textContent = r.gain_ft;
+   456	    $("r-grade").textContent = r.max_grade_pct + "%";
+   457	    $("r-ltsbar").outerHTML = ltsBar(r.miles_by_lts).replace("<div", '<div id="r-ltsbar"');
+   458	    $("r-ltsnums").outerHTML = ltsNums(r.miles_by_lts).replace("<div", '<div id="r-ltsnums"');
+   459	    $("r-viol").innerHTML = r.violations.length
+   460	      ? "⚠ Banned-road violations: " + r.violations.map((v) => `${v.road} (${v.miles} mi)`).join(", ")
+   461	      : "";
+   462	    const extras = [];
+   463	    if (r.unpaved_miles) extras.push(`${r.unpaved_miles} mi unpaved`);
+   464	    if (r.crossings) extras.push(`${r.crossings} major-road crossings`);
+   465	    if (r.repeated_fraction > 0.05) extras.push(`${Math.round(r.repeated_fraction * 100)}% repeated roads`);
+   466	    if (r.reasons) extras.push(r.reasons.join(" · "));
+   467	    $("r-extra").textContent = extras.join(" · ");
+   468	    renderProfile(r.profile);
+   469	    const turns = r.turns.filter((t) => t.type !== "finish");
+   470	    $("turns-summary").textContent = `Turns (${r.turn_count})`;
+   471	    $("turns").innerHTML = turns.map((t) => `<li><span class="at">${t.at_mi.toFixed(1)} mi</span><span class="dir">${t.type === "start" ? "Start on" : t.type}</span><span>${t.name} <span style="color:#6b6b70">(${t.distance_mi.toFixed(1)} mi)</span></span></li>`).join("")
+   472	      + `<li><span class="at">${r.distance_mi.toFixed(1)} mi</span><span class="dir">finish</span><span>back home</span></li>`;
+   473	    $("export-gpx").onclick = () => exportGpx(r);
+   474	    $("fit-route").onclick = () => fitRoute(r);
+   475	  }
+   476	
+   477	  function renderProfile(profile) {
+   478	    const svg = $("profile");
+   479	    svg.innerHTML = "";
+   480	    if (!profile || profile.length < 2) return;
+   481	    const W = 400, H = 110, padL = 34, padB = 16, padT = 6;
+   482	    const xs = profile.map((p) => p[0] / 1609.344), ys = profile.map((p) => p[1] * 3.28084);
+   483	    const xmax = Math.max(...xs) || 1;
+   484	    let ymin = Math.min(...ys), ymax = Math.max(...ys);
+   485	    if (ymax - ymin < 50) { ymax = ymin + 50; }
+   486	    const X = (x) => padL + (x / xmax) * (W - padL - 4);
+   487	    const Y = (y) => padT + (1 - (y - ymin) / (ymax - ymin)) * (H - padT - padB);
+   488	    const pts = xs.map((x, i) => `${X(x).toFixed(1)},${Y(ys[i]).toFixed(1)}`);
+   489	    const ns = "http://www.w3.org/2000/svg";
+   490	    const mk = (tag, attrs, text) => { const e = document.createElementNS(ns, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; svg.appendChild(e); return e; };
+   491	    mk("path", { d: `M${X(0)},${H - padB} L${pts.join(" L")} L${X(xmax)},${H - padB} Z`, fill: "#dbe7fb" });
+   492	    mk("path", { d: `M${pts.join(" L")}`, fill: "none", stroke: "#1a73e8", "stroke-width": 1.8 });
+   493	    [ymin, ymax].forEach((y) => { mk("line", { x1: padL, x2: W - 4, y1: Y(y), y2: Y(y), stroke: "#ddd", "stroke-width": 0.5 }); mk("text", { x: 2, y: Y(y) + 4, "font-size": 10, fill: "#6b6b70" }, Math.round(y) + " ft"); });
+   494	    for (let m = 0; m <= xmax; m += xmax > 12 ? 5 : xmax > 6 ? 2 : 1) mk("text", { x: X(m) - 4, y: H - 3, "font-size": 10, fill: "#6b6b70" }, m + (m === 0 ? " mi" : ""));
+   495	    const cursor = mk("line", { x1: 0, x2: 0, y1: padT, y2: H - padB, stroke: "#333", "stroke-width": 1, visibility: "hidden" });
+   496	    const dot = mk("circle", { r: 3.5, fill: "#1a73e8", stroke: "#fff", "stroke-width": 1.5, visibility: "hidden" });
+   497	    const readout = $("profile-readout");
+   498	    const onMove = (ev) => {
+   499	      const rect = svg.getBoundingClientRect();
+   500	      const px = (ev.touches ? ev.touches[0].clientX : ev.clientX) - rect.left;
+   501	      const xmi = Math.max(0, Math.min(xmax, ((px / rect.width) * W - padL) / (W - padL - 4) * xmax));
+   502	      let i = 0; while (i < xs.length - 1 && xs[i] < xmi) i++;
+   503	      cursor.setAttribute("x1", X(xs[i])); cursor.setAttribute("x2", X(xs[i])); cursor.setAttribute("visibility", "visible");
+   504	      dot.setAttribute("cx", X(xs[i])); dot.setAttribute("cy", Y(ys[i])); dot.setAttribute("visibility", "visible");
+   505	      readout.textContent = `${xs[i].toFixed(2)} mi · ${Math.round(ys[i])} ft`;
+   506	      const coord = state.selected && state.selected.geometry[i];
+   507	      if (coord) {
+   508	        if (!state.hoverMarker) { const el = document.createElement("div"); el.className = "hover-marker"; state.hoverMarker = new maplibregl.Marker({ element: el }); }
+   509	        state.hoverMarker.setLngLat(coord).addTo(map);
+   510	      }
+   511	    };
+   512	    const onLeave = () => { cursor.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); if (state.hoverMarker) state.hoverMarker.remove(); };
+   513	    svg.onmousemove = onMove; svg.ontouchmove = (e) => { onMove(e); e.preventDefault(); }; svg.ontouchstart = onMove;
+   514	    svg.onmouseleave = onLeave; svg.ontouchend = onLeave;
+   515	  }
+   516	
+   517	  async function exportGpx(route) {
+   518	    try {
+   519	      const r = await api("/gpx", { route, name: route.name });
+   520	      const blob = await r.blob();
+   521	      const a = document.createElement("a");
+   522	      a.href = URL.createObjectURL(blob);
+   523	      a.download = (route.name || "quietloops").replace(/[^A-Za-z0-9._-]+/g, "-") + ".gpx";
+   524	      document.body.appendChild(a); a.click(); a.remove();
+   525	      toast("GPX downloaded");
+   526	    } catch (e) { toast("GPX export failed: " + e.message); }
+   527	  }
+   528	
+   529	  // ---------- manual mode ----------
+   530	  $("close-loop").addEventListener("click", () => {
+   531	    state.closeLoop = !state.closeLoop;
+   532	    $("close-loop").textContent = `Return home: ${state.closeLoop ? "on" : "off"}`;
+   533	    rerouteManual();
+   534	  });
+   535	  $("clear-vias").addEventListener("click", () => { state.vias.forEach((v) => v.marker.remove()); state.vias = []; renderVias(); showRoute(null); });
+   536	
+   537	  function manualActive() { return $("manual").classList.contains("on"); }
+   538	
+   539	  function onMapClick(e) {
+   540	    if (!manualActive()) return;
+   541	    if (e.defaultPrevented || (e.originalEvent && e.originalEvent._roadHit)) return;
+   542	    addVia(e.lngLat.lat, e.lngLat.lng);
+   543	  }
+   544	
+   545	  function addVia(lat, lon) {
+   546	    const el = document.createElement("div");
+   547	    el.className = "via-marker";
+   548	    const marker = new maplibregl.Marker({ element: el, draggable: true }).setLngLat([lon, lat]).addTo(map);
+   549	    const via = { lat, lon, marker };
+   550	    marker.on("dragend", () => { const p = marker.getLngLat(); via.lat = p.lat; via.lon = p.lng; rerouteManual(); });
+   551	    // delete: right-click or long-press
+   552	    let timer = null;
+   553	    el.addEventListener("contextmenu", (ev) => { ev.preventDefault(); removeVia(via); });
+   554	    el.addEventListener("touchstart", () => { timer = setTimeout(() => removeVia(via), 600); }, { passive: true });
+   555	    el.addEventListener("touchend", () => clearTimeout(timer));
+   556	    el.addEventListener("touchmove", () => clearTimeout(timer));
+   557	    state.vias.push(via);
+   558	    renderVias();
+   559	    rerouteManual();
+   560	  }
+   561	  function removeVia(via) {
+   562	    via.marker.remove();
+   563	    state.vias = state.vias.filter((v) => v !== via);
+   564	    renderVias();
+   565	    rerouteManual();
+   566	  }
+   567	  function renderVias() {
+   568	    state.vias.forEach((v, i) => (v.marker.getElement().textContent = i + 1));
+   569	    $("via-list").textContent = state.vias.length ? `${state.vias.length} via-point(s): ` + state.vias.map((v, i) => `${i + 1} (${v.lat.toFixed(4)}, ${v.lon.toFixed(4)})`).join(", ") : "No via-points yet.";
+   570	  }
+   571	
+   572	  let rerouteTimer = null;
+   573	  function rerouteManual() {
+   574	    clearTimeout(rerouteTimer);
+   575	    rerouteTimer = setTimeout(doRerouteManual, 120);
+   576	  }
+   577	  async function doRerouteManual() {
+   578	    if (!state.vias.length) { if (manualActive()) showRoute(null); return; }
+   579	    const h = state.config.home;
+   580	    const points = [[h.lat, h.lon], ...state.vias.map((v) => [v.lat, v.lon])];
+   581	    busy(true, "Routing…");
+   582	    try {
+   583	      const r = await (await api("/route", { points, close_loop: state.closeLoop, prefs: currentPrefs() })).json();
+   584	      showRoute(r, { fit: false });
+   585	      if (r.violations.length) toast("⚠ Route uses banned road: " + r.violations.map((v) => v.road).join(", "), 4000);
+   586	    } catch (e) { toast("Routing failed: " + e.message); }
+   587	    finally { busy(false); }
+   588	  }
+   589	
+   590	  // ---------- road tap: ban / prefer ----------
+   591	  function onRoadClick(e) {
+   592	    if (!manualActive()) return;
+   593	    const f = e.features && e.features[0];
+   594	    if (!f) return;
+   595	    e.originalEvent._roadHit = true; e._roadHit = true;
+   596	    const p = f.properties;
+   597	    const eid = p.eid;
+   598	    const status = state.userPrefs.banned.includes(eid) ? "banned by you" : state.userPrefs.preferred.includes(eid) ? "preferred by you" : "";
+   599	    const html = `<b>${p.name || p.ref || "unnamed " + p.class}</b><br>LTS ${p.lts} · ${p.class} · ${Math.round(p.maxspeed)} mph · ${p.length_mi} mi${p.banned ? '<br><span style="color:#c62828;font-weight:600">banned by default rules</span>' : ""}${status ? "<br><i>" + status + "</i>" : ""}
+   600	      <div class="popup-actions"><button data-a="via" class="add-via">+ Via-point here</button></div>
+   601	      <div class="popup-actions"><button data-a="ban">Ban</button><button data-a="prefer">Prefer</button><button data-a="clear">Clear</button></div>`;
+   602	    const popup = new maplibregl.Popup({ closeButton: true, maxWidth: "260px" }).setLngLat(e.lngLat).setHTML(html).addTo(map);
+   603	    popup.getElement().querySelectorAll("button[data-a]").forEach((b) => b.addEventListener("click", async () => {
+   604	      if (b.dataset.a === "via") { popup.remove(); addVia(e.lngLat.lat, e.lngLat.lng); return; }
+   605	      try {
+   606	        state.userPrefs = await (await api("/prefs/toggle", { eid, action: b.dataset.a })).json();
+   607	        renderPrefsSummary(); drawUserPrefs(); popup.remove();
+   608	        toast(b.dataset.a === "clear" ? "Preference cleared" : `Road ${b.dataset.a === "ban" ? "banned" : "preferred"}; routes will avoid/favor it`);
+   609	        rerouteManual();
+   610	      } catch (err) { toast("Could not save preference: " + err.message); }
+   611	    }));
+   612	  }
+   613	  function renderPrefsSummary() {
+   614	    const b = state.userPrefs.banned.length, p = state.userPrefs.preferred.length;
+   615	    $("prefs-summary").textContent = `Your road preferences: ${b} banned, ${p} preferred (saved in config/user_prefs.json).`;
+   616	  }
+   617	
+   618	  // expose for the Playwright script / debugging
+   619	  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab };
+   620	})();

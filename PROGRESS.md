@@ -17,6 +17,10 @@ make screenshot   # Playwright captures into docs/screenshots/
 Home and radius: `config/settings.toml`. Bans: `config/bans.geojson`. LTS rules: `config/lts_rules.yaml`.
 User road bans/preferences from the UI: `config/user_prefs.json`.
 
+Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make build` (re-downloads
+`data/raw`, which is not in git). Claude Code chat history for this project lives in `claude-sync/project`:
+`bash claude-sync/sync.sh import` after pulling, `bash claude-sync/sync.sh export` before committing.
+
 ## What works
 
 - **Phase 1 — data + stress map**: pyrosm reads the Geofabrik NJ extract inside home ± 10 mi
