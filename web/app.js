@@ -109,8 +109,18 @@
       paint: { "line-color": ["match", ["get", "kind"], "banned", "#8e0000", "#1a73e8"], "line-width": 7, "line-opacity": 0.45, "line-dasharray": [0.6, 1.2] },
     });
     // route
-    map.addLayer({ id: "route-casing", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#fff", "line-width": 9 } });
-    map.addLayer({ id: "route-line", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#1a73e8", "line-width": 5 } });
+    // the drawn route is coloured by LTS class like the stress layer; a dark casing
+    // separates it from the thinner roads underneath, banned stretches are dashed
+    map.addLayer({ id: "route-casing", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#1b2a4a", "line-width": 10, "line-opacity": 0.9 } });
+    map.addLayer({
+      id: "route-line", type: "line", source: "route",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": ["match", ["get", "lts"], 1, LTS_COLORS[1], 2, LTS_COLORS[2], 3, LTS_COLORS[3], 4, LTS_COLORS[4], "#1a73e8"],
+        "line-width": 5,
+      },
+    });
+    map.addLayer({ id: "route-banned", type: "line", source: "route", filter: ["==", ["get", "banned"], true], layout: { "line-cap": "butt" }, paint: { "line-color": "#fff", "line-width": 2, "line-dasharray": [1, 2] } });
 
     await loadConfig();
     await loadBans();
@@ -251,7 +261,8 @@
   // ---------- route drawing + card ----------
   function showRoute(route, opts) {
     state.selected = route;
-    const fc = route ? { type: "FeatureCollection", features: [{ type: "Feature", geometry: { type: "LineString", coordinates: route.geometry }, properties: {} }] } : empty;
+    const segs = route && route.segments && route.segments.length ? route.segments : (route ? [{ lts: 0, banned: false, coords: route.geometry }] : []);
+    const fc = { type: "FeatureCollection", features: segs.map((s) => ({ type: "Feature", geometry: { type: "LineString", coordinates: s.coords }, properties: { lts: s.lts, banned: s.banned } })) };
     map.getSource("route").setData(fc);
     renderRouteCard(route);
     if (route && opts && opts.fit) fitRoute(route);

@@ -29,6 +29,7 @@ class Route:
     repeated_fraction: float = 0.0
     geometry: list[list[float]] = field(default_factory=list)  # [[lon, lat], ...]
     profile: list[list[float]] = field(default_factory=list)  # [[dist_m, elev_m], ...]
+    segments: list[dict] = field(default_factory=list)  # [{lts, banned, coords}] runs
     turns: list[dict] = field(default_factory=list)
     name: str = "route"
     legs: list[int] = field(default_factory=list)  # edge count per leg
@@ -56,6 +57,7 @@ class Route:
             "turn_count": len([t for t in self.turns if t["type"] in ("left", "right", "u-turn")]),
             "turns": self.turns,
             "geometry": self.geometry,
+            "segments": self.segments,
             "profile": self.profile,
             "eids": sorted({str(e) for e in self.extra.get("eids", [])}),
             **{k: v for k, v in self.extra.items() if k != "eids"},
@@ -172,6 +174,7 @@ def build_route(
     r.repeated_fraction = repeated / r.distance_m if r.distance_m else 0.0
     r.crossings = _count_crossings(rg, edges)
     r.geometry, r.profile = _geometry_and_profile(rg, edges)
+    r.segments = _segments(rg, edges, banned)
     r.turns = turn_list(rg, edges)
     r.extra["eids"] = [str(rg.eid[e]) for e in edges]
     return r
@@ -216,6 +219,20 @@ def _name(d: dict) -> str:
     if name and ref:
         return f"{name} ({ref})"
     return str(name or ref or f"unnamed {d.get('highway')}")
+
+
+def _segments(rg: RoutingGraph, edges: list[int], banned: np.ndarray) -> list[dict]:
+    """Consecutive edges with the same LTS class and ban status, merged into one
+    coordinate run each, so the UI can colour the drawn route by stress class."""
+    runs: list[dict] = []
+    for e, b in zip(edges, banned, strict=True):
+        lts = int(rg.lts[e])
+        pts = [[round(x, 6), round(y, 6)] for x, y in rg.edge_data(e)["geometry"].coords]
+        if runs and runs[-1]["lts"] == lts and runs[-1]["banned"] == bool(b):
+            runs[-1]["coords"].extend(pts[1:])
+        else:
+            runs.append({"lts": lts, "banned": bool(b), "coords": pts})
+    return runs
 
 
 def _geometry_and_profile(rg: RoutingGraph, edges: list[int]) -> tuple[list, list]:

@@ -43,7 +43,8 @@ User road bans/preferences from the UI: `config/user_prefs.json`.
 - **Phase 3 — web UI** (`web/`, MapLibre GL, OSM raster tiles, no build step): LTS-colored
   stress layer, home marker, hatched-red bans, loop panel (distance/hills/stress cap/shape/
   direction, candidates with LTS bars, mini profiles, reasons), route card (stats, violations
-  in red, elevation profile with hover + map marker, turn list, GPX export), manual mode
+  in red, elevation profile with hover + map marker, turn list, GPX export); the drawn
+  route is coloured by LTS class per segment (banned stretches dashed), manual mode
   (tap to add via-points, drag to move, long-press/right-click to delete, live re-route),
   tap a road to ban/prefer it or add a via-point there (persisted via `/prefs`). Bottom
   sheet on phones, side panel on desktop; map recentres on the configured home. The stress

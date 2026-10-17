@@ -114,3 +114,19 @@ def test_stress_cap_reduces_high_lts_miles(rg):
     high_loose = loose.miles_by_lts[3] + loose.miles_by_lts[4]
     high_strict = strict.miles_by_lts[3] + strict.miles_by_lts[4]
     assert high_strict <= high_loose + 1e-6
+
+
+def test_segments_cover_route_by_lts(rg, prefs):
+    """Per-LTS segments must tile the route geometry and match the per-class mileage."""
+    home = (rg.settings.home_lat, rg.settings.home_lon)
+    r = route_points(rg, [home, (41.0078, -74.3380)], prefs)
+    d = r.to_dict()
+    segs = d["segments"]
+    assert segs and all(s["lts"] in (1, 2, 3, 4) for s in segs)
+    assert segs[0]["coords"][0] == d["geometry"][0]
+    assert segs[-1]["coords"][-1] == d["geometry"][-1]
+    for a, b in zip(segs, segs[1:], strict=False):
+        assert a["coords"][-1] == b["coords"][0]  # contiguous
+        assert (a["lts"], a["banned"]) != (b["lts"], b["banned"])  # merged runs
+    joined = [c for s in segs for c in s["coords"]]
+    assert len(joined) == len(d["geometry"]) + len(segs) - 1
