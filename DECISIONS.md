@@ -81,3 +81,8 @@ Judgment calls made during the unattended build, newest at the bottom.
     stress GeoJSON fetched once (and gzip-compressed by the API), map recentres on the home
     from `/api/config`, API input validation (422 instead of 500), Playwright script asserts
     the manual route is really a new "Manual route" through the clicked points.
+23. **Road-name labels** are a MapLibre symbol layer over the stress GeoJSON (`name`, falling
+    back to `ref`), visible from zoom 13.5, drawn above the route. Glyphs come from the
+    keyless MapLibre demo glyph server (`demotiles.maplibre.org/font/...`, "Noto Sans
+    Regular"; "Open Sans Regular" is not hosted there). Offline use will need local glyphs
+    alongside the PMTiles basemap (already a next step).

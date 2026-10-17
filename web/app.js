@@ -58,6 +58,8 @@
     container: "map",
     style: {
       version: 8,
+      // keyless glyph server for road-name labels (Open Sans / Noto)
+      glyphs: "https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf",
       sources: {
         osm: {
           type: "raster",
@@ -121,6 +123,21 @@
       },
     });
     map.addLayer({ id: "route-banned", type: "line", source: "route", filter: ["==", ["get", "banned"], true], layout: { "line-cap": "butt" }, paint: { "line-color": "#fff", "line-width": 2, "line-dasharray": [1, 2] } });
+    // road names along every road, drawn above the route so they stay readable
+    map.addLayer({
+      id: "road-labels", type: "symbol", source: "stress", minzoom: 13.5,
+      layout: {
+        "symbol-placement": "line",
+        "text-field": ["coalesce", ["get", "name"], ["get", "ref"], ""],
+        "text-font": ["Noto Sans Regular"],
+        "text-size": ["interpolate", ["linear"], ["zoom"], 13.5, 10, 16, 13, 18, 15],
+        "text-max-angle": 30,
+        "symbol-spacing": 300,
+        "text-padding": 4,
+        "text-letter-spacing": 0.02,
+      },
+      paint: { "text-color": "#1d1d1f", "text-halo-color": "rgba(255,255,255,0.92)", "text-halo-width": 2 },
+    });
 
     await loadConfig();
     await loadBans();

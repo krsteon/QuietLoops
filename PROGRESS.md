@@ -44,7 +44,8 @@ User road bans/preferences from the UI: `config/user_prefs.json`.
   stress layer, home marker, hatched-red bans, loop panel (distance/hills/stress cap/shape/
   direction, candidates with LTS bars, mini profiles, reasons), route card (stats, violations
   in red, elevation profile with hover + map marker, turn list, GPX export); the drawn
-  route is coloured by LTS class per segment (banned stretches dashed), manual mode
+  route is coloured by LTS class per segment (banned stretches dashed), road names labelled
+  along roads above the route from zoom 13.5, manual mode
   (tap to add via-points, drag to move, long-press/right-click to delete, live re-route),
   tap a road to ban/prefer it or add a via-point there (persisted via `/prefs`). Bottom
   sheet on phones, side panel on desktop; map recentres on the configured home. The stress
