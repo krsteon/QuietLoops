@@ -20,6 +20,18 @@ log = logging.getLogger(__name__)
 
 app = FastAPI(title="QuietLoops", version="0.1.0")
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+@app.middleware("http")
+async def no_cache_for_ui(request, call_next):
+    """The UI is a single page served from disk; never let the browser cache a stale
+    app.js/index.html after a code change (the API responses are not cached anyway)."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
+
 _lock = threading.Lock()
 _rg: RoutingGraph | None = None
 
