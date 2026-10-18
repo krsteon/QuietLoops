@@ -5,6 +5,10 @@ triangle home -> via1 -> via2 -> home is roughly the target distance (after a de
 factor), snapped to quiet (LTS<=2, degree>=3) intersections, and routed on the penalized
 graph with a re-use penalty so the return leg differs from the outbound leg. A single
 correction pass rescales the arc when a candidate's length misses the target.
+
+With a car-free preference (Prefs.carfree > 0) a trail-anchor pass also routes loops
+home -> trail entry -> trail exit -> home through the car-free networks within reach, and the
+score rewards car-free miles (config/carfree.yaml "loops").
 """
 
 from __future__ import annotations
@@ -61,8 +65,11 @@ def _bearings(req: LoopRequest, step: float) -> list[float]:
     return [float(x) for x in np.arange(0, 360, step)]
 
 
-def score(route: Route, req: LoopRequest) -> tuple[float, list[str]]:
-    """Lower is better. Returns (score, human reasons)."""
+def score(
+    route: Route, req: LoopRequest, carfree: float = 0.0, cf_cfg: dict | None = None
+) -> tuple[float, list[str]]:
+    """Lower is better. Returns (score, human reasons). carfree = the car-free preference:
+    car-free miles (weighted by class credit) lower the score by rank_bonus per mile/mile."""
     d_mi = route.distance_mi
     target = req.distance_mi
     reasons: list[str] = []
@@ -96,7 +103,23 @@ def score(route: Route, req: LoopRequest) -> tuple[float, list[str]]:
     s_cross = 0.15 * route.crossings
     if route.crossings:
         reasons.append(f"{route.crossings} major-road crossing(s)")
-    total = s_dist + s_stress + s_ban + s_climb + s_repeat + s_cross
+    # woods trails (singletrack, hiking trails): routable but not an everyday ride
+    woods = float(route.extra.get("excluded_trail_miles") or 0.0)
+    s_excl = 10.0 * woods
+    if woods >= 0.05:
+        reasons.append(f"{woods:.1f} mi on woods trails")
+    s_cf = 0.0
+    cf_mi = float(route.extra.get("carfree_miles") or 0.0)
+    if cf_mi >= 0.1:
+        runs = route.extra.get("trails") or []
+        main = max(runs, key=lambda t: t["miles"], default=None)
+        where = f" on {main['name']} ({main['label']})" if main and main.get("name") else ""
+        reasons.append(f"{cf_mi:.1f} mi car-free{where}")
+    if carfree > 0 and cf_cfg:
+        bonus = float((cf_cfg.get("loops") or {}).get("rank_bonus", 4.0))
+        credit = float(route.extra.get("carfree_credit_mi") or 0.0)
+        s_cf = -carfree * bonus * credit / max(d_mi, 0.1)
+    total = s_dist + s_stress + s_ban + s_climb + s_repeat + s_cross + s_excl + s_cf
     return total, reasons
 
 
@@ -228,15 +251,34 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
     w0 = rg.weights(prefs)
     target_m = req.distance_mi * MILE_M
     must_nodes = [rg.snap(lat, lon) for lat, lon in req.must_visit]
+    cf_pref = min(max(float(prefs.carfree), 0.0), 1.0)
+    lc = rg.cf_cfg.get("loops") or {}
+    ac = lc.get("anchors") or {}
 
     candidates: list[tuple[float, list[str], Route, dict]] = []
+
+    def lts34(route: Route) -> float:
+        return route.miles_by_lts.get(3, 0.0) + route.miles_by_lts.get(4, 0.0)
+
+    def best_plain_lts34() -> float | None:
+        """LTS 3-4 miles of the quietest non-trail candidate (inside +-10 % when any is)."""
+        plain = [c for c in candidates if c[3].get("shape") != "trail"]
+        inside = [c for c in plain if abs(c[2].distance_m - target_m) / target_m <= 0.10]
+        pool = inside or plain
+        return min(lts34(c[2]) for c in pool) if pool else None
 
     def consider(route: Route | None, meta: dict) -> Route | None:
         if route is None or route.distance_m <= 0:
             return None
         if route.distance_m > 2.5 * target_m:  # via snapped into a far pocket; useless
             return None
-        s, reasons = score(route, req)
+        if meta.get("shape") == "trail":
+            # a trail is not worth much more busy road than the quietest plain loop rides
+            best = best_plain_lts34()
+            extra = float(ac.get("max_extra_lts34_mi", 1.5))
+            if best is not None and lts34(route) > best + extra:
+                return None
+        s, reasons = score(route, req, cf_pref, rg.cf_cfg)
         candidates.append((s, reasons, route, meta))
         return route
 
@@ -306,6 +348,28 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
             kept.append(eids)
         return len(kept)
 
+    def chain_route(nodes: list[int], reuse: float) -> Route | None:
+        chain = [rg.home, *must_nodes, *nodes, rg.home]
+        chain = [n for i, n in enumerate(chain) if i == 0 or n != chain[i - 1]]
+        r = route_nodes(
+            rg,
+            chain,
+            prefs,
+            reuse_penalty=reuse,
+            base_weights=w0,
+            limit=_leg_limit(req),
+            prune=True,
+        )
+        if r is not None:
+            r.extra["vias"] = [[float(rg.lat[v]), float(rg.lon[v])] for v in nodes]
+            r.extra["via_nodes"] = list(nodes)
+        return r
+
+    # trail anchors: loops home -> trail entry -> trail exit -> home through the car-free
+    # networks within reach (before the refinement and stretch passes, so they count)
+    if req.mode != "out_and_back" and cf_pref > 0:
+        _trail_anchor_pass(rg, req, target_m, detour, chain_route, consider)
+
     # short loops snap onto few quiet intersections, so the rescaling above can stall;
     # refine with lollipops through the k nearest quiet intersections over a finer radius
     # sweep until enough candidates sit inside +-10 % (2 Dijkstras each; the time caps
@@ -328,23 +392,6 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
                         ),
                         {"bearing": bearing, "shape": "lollipop", "scale": scale},
                     )
-
-    def chain_route(nodes: list[int], reuse: float) -> Route | None:
-        chain = [rg.home, *must_nodes, *nodes, rg.home]
-        chain = [n for i, n in enumerate(chain) if i == 0 or n != chain[i - 1]]
-        r = route_nodes(
-            rg,
-            chain,
-            prefs,
-            reuse_penalty=reuse,
-            base_weights=w0,
-            limit=_leg_limit(req),
-            prune=True,
-        )
-        if r is not None:
-            r.extra["vias"] = [[float(rg.lat[v]), float(rg.lon[v])] for v in nodes]
-            r.extra["via_nodes"] = list(nodes)
-        return r
 
     # shape diversity pass: asymmetric triangles and different re-use penalties give
     # loops through other streets when the symmetric shapes all collapse onto one road
@@ -439,13 +486,22 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
         looser = select(min(jac + 0.2, 0.9))
         if n_in_window(looser) > n_in_window(chosen):
             chosen = looser
+    chosen = _reserve_carfree_slot(chosen, candidates, target_m, cf_pref, lc)
 
+    from .carfree import trail_options
     from .explain import explain_route, load_explain_config
 
     ecfg = load_explain_config(settings.root)
+    inside = [c for c in candidates if abs(c[2].distance_m - target_m) / target_m <= 0.10]
+    quiet34 = min((lts34(c[2]) for c in inside), default=None)
     out = []
     for rank, (s, reasons, route, meta) in enumerate(chosen, start=1):
         route.name = _name_route(route, meta, req)
+        reasons = list(reasons)
+        cf_mi = float(route.extra.get("carfree_miles") or 0.0)
+        if cf_mi >= 0.1 and quiet34 is not None and lts34(route) > quiet34 + 0.05:
+            reasons.append(f"+{lts34(route) - quiet34:.1f} mi busy road to reach it")
+        opts = trail_options(rg, route, prefs, protect_nodes=set(must_nodes))
         d = route.to_dict()
         d.update(
             {
@@ -454,16 +510,145 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
                 "reasons": reasons,
                 "bearing": meta["bearing"],
                 "mode": req.mode,
-                "explain": explain_route(rg, route, prefs, ecfg),
+                "trail_options": opts,
+                "explain": explain_route(rg, route, prefs, ecfg, options=opts["options"]),
             }
         )
+        if meta.get("trail"):
+            d["trail"] = meta["trail"]
         out.append(d)
     return out
+
+
+def carfree_hint(rg: RoutingGraph, cands: list[dict]) -> dict | None:
+    """The nearest car-free path from home (network distance) when no candidate rides one
+    and none has a tap-in option; None otherwise."""
+    from .carfree import nearest_carfree
+
+    lc = rg.cf_cfg.get("loops") or {}
+    min_mi = float(lc.get("hint_min_carfree_mi", 0.1))
+    for c in cands:
+        if float(c.get("carfree_miles") or 0.0) >= min_mi:
+            return None
+        if ((c.get("trail_options") or {}).get("options")) or []:
+            return None
+    return nearest_carfree(rg, [rg.home])
+
+
+def _reserve_carfree_slot(chosen, candidates, target_m, cf_pref, lc):
+    """Seek out: when no chosen loop rides at least min_carfree_mi verified car-free but a
+    candidate inside +-10 % does, it takes the last slot."""
+    rs = lc.get("reserve_slot") or {}
+    if cf_pref < float(rs.get("min_pref", 1.0)) or not chosen:
+        return chosen
+    need = float(rs.get("min_carfree_mi", 0.25))
+
+    def verified(route: Route) -> float:
+        e = route.extra
+        return float(e.get("carfree_miles") or 0.0) - float(
+            e.get("carfree_unverified_miles") or 0.0
+        )
+
+    if any(verified(c[2]) >= need for c in chosen):
+        return chosen
+    pool = [
+        c
+        for c in candidates
+        if abs(c[2].distance_m - target_m) / target_m <= 0.10 and verified(c[2]) >= need
+    ]
+    if not pool:
+        return chosen
+    best = min(pool, key=lambda c: c[0])
+    return [*chosen[:-1], best] if len(chosen) > 1 else [best]
+
+
+def _anchor_info(rg: RoutingGraph) -> dict[int, tuple[int, float]]:
+    """component id -> (entry access node, quiet-route length from home in metres), for the
+    indexed car-free networks; home is fixed, so this is computed once per RoutingGraph."""
+    cached = getattr(rg, "_cf_anchor_info", None)
+    if cached is not None:
+        return cached
+    from scipy.sparse.csgraph import dijkstra
+
+    dist, pred = dijkstra(
+        rg.csr(rg.weights(Prefs())), directed=True, indices=rg.home, return_predecessors=True
+    )
+    min_m = float(rg.cf_cfg.get("min_component_m", 400))
+    info: dict[int, tuple[int, float]] = {}
+    for c in rg.cf_components:
+        if c.length_m < min_m:
+            continue
+        acc = [n for n in c.access if np.isfinite(dist[n])]
+        if not acc:
+            continue
+        a = min(acc, key=lambda n: dist[n])
+        path = rg.path_from_pred(pred, rg.home, a)
+        info[c.id] = (a, float(rg.length[path].sum()) if path else 0.0)
+    rg._cf_anchor_info = info
+    return info
+
+
+def _trail_anchor_pass(rg, req, target_m, detour, chain_route, consider) -> None:
+    from scipy.sparse.csgraph import dijkstra
+
+    lc = rg.cf_cfg.get("loops") or {}
+    ac = lc.get("anchors") or {}
+    credit = {int(k): float(v) for k, v in (lc.get("credit") or {}).items()}
+    reach = float(ac.get("reach_factor", 1.1))
+    cap = float(ac.get("time_cap_s", 4.0))
+    reuse = float(ac.get("reuse", 1.5))
+    lo, hi = (float(x) for x in ac.get("stretch_window", [0.6, 0.92]))
+    t0 = time.time()
+    info = _anchor_info(rg)
+    comps = [rg.cf_components[cid] for cid, (_a, m) in info.items() if 2 * m <= reach * target_m]
+    comps.sort(key=lambda c: -c.length_m * credit.get(c.cls, 0.0))
+    for c in comps[: int(ac.get("max_components", 12))]:
+        if time.time() - t0 > cap:
+            break
+        a = info[c.id][0]
+        td = dijkstra(rg.cf_csr, directed=False, indices=a)
+        acc = [n for n in c.access if n != a and np.isfinite(td[n])]
+        if not acc:
+            continue
+        far = max(td[n] for n in acc)
+        exits: list[int] = []
+        for f in ac.get("exits", [0.33, 0.66, 1.0]):
+            b = min(acc, key=lambda n, f=f: abs(td[n] - float(f) * far))
+            if b not in exits:
+                exits.append(b)
+        bearing = math.degrees(math.atan2(rg.xm[a] - rg.xm[rg.home], rg.ym[a] - rg.ym[rg.home]))
+        meta = {"bearing": bearing % 360, "shape": "trail", "trail": c.name or None}
+        for b in exits:
+            # through the trail either way, and out and back along it (a linear rail-trail
+            # is mostly ridden that way: home -> b -> a -> b -> home rides it twice)
+            for order in ([a, b], [b, a], [b, a, b], [a, b, a]):
+                if time.time() - t0 > cap:
+                    return
+                r = consider(chain_route(order, reuse), dict(meta))
+                if r is None or not lo * target_m <= r.distance_m < hi * target_m:
+                    continue
+                # one stretch via off the trail exit b, at 8 angles, until one fits
+                off = (target_m - r.distance_m) / 2.0 / detour
+                for ang in (0.0, 90.0, -90.0, 45.0, -45.0, 135.0, -135.0, 180.0):
+                    rad = math.radians(meta["bearing"] + ang)
+                    via = rg.snap_good(
+                        rg.xm[b] + off * math.sin(rad), rg.ym[b] + off * math.cos(rad)
+                    )
+                    if via in order:
+                        continue
+                    chain = [*order, via] if order[-1] == b else [via, *order]
+                    if len(chain) > 3 and chain[0] == via:
+                        chain = [*order, via]
+                    r2 = consider(chain_route(chain, reuse), {**meta, "stretched": True})
+                    if r2 is not None and abs(r2.distance_m - target_m) / target_m <= 0.10:
+                        break
 
 
 def _name_route(route: Route, meta: dict, req: LoopRequest) -> str:
     roads = [t for t in route.turns if t["name"] and not t["name"].startswith("unnamed")]
     best = max(roads, key=lambda t: t["distance_mi"], default=None)
     via = f" via {best['name'].split(' (')[0]}" if best else ""
+    if meta.get("shape") == "trail" and meta.get("trail"):
+        via = f" via {meta['trail']}"
     kind = "out-and-back" if req.mode == "out_and_back" else "loop"
     return f"{compass(meta['bearing'])} {route.distance_mi:.1f} mi {kind}{via}"

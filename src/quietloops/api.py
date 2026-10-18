@@ -13,7 +13,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, conlist, field_validator
+from pydantic import BaseModel, Field, conlist, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from .config import (
@@ -82,16 +82,30 @@ class PrefsIn(BaseModel):
     stress_cap: int = Field(4, ge=1, le=4)
     avoid_unpaved: bool = False
     morning_commute: bool = False
+    # car-free paths: 0 off, 0.5 prefer (the UI default), 1 seek out (DECISIONS.md 60)
+    carfree: float = Field(0.5, ge=0, le=1)
     banned_eids: list[str] = Field(default_factory=list)
     preferred_eids: list[str] = Field(default_factory=list)
 
 
 class RouteIn(BaseModel):
-    points: list[LatLon] = Field(min_length=1)  # [[lat, lon], ...] ordered, first is start
-    prefs: PrefsIn = Field(default_factory=PrefsIn)
-    close_loop: bool = False  # append home at the end
+    """Either points (snapped and routed) or path (an exact node sequence, e.g. a car-free
+    option's "path": every consecutive pair must still be an edge, else 409)."""
 
-    _check_points = field_validator("points")(_check_points)
+    points: list[LatLon] | None = Field(None, min_length=1)  # [[lat, lon], ...] ordered
+    path: list[int] | None = Field(None, min_length=2)  # OSM node ids
+    protect: list[int] = Field(default_factory=list)  # OSM node ids the route must keep
+    name: str | None = Field(None, max_length=120)
+    prefs: PrefsIn = Field(default_factory=PrefsIn)
+    close_loop: bool = False  # append home at the end (points only)
+
+    _check_points = field_validator("points")(lambda v: _check_points(v) if v is not None else v)
+
+    @model_validator(mode="after")
+    def _one_of(self):
+        if (self.points is None) == (self.path is None):
+            raise ValueError("give exactly one of points or path")
+        return self
 
 
 class LoopsIn(BaseModel):
@@ -174,35 +188,60 @@ def bans() -> dict:
 
 @app.post("/route")
 def route(body: RouteIn) -> dict:
-    from .routing import route_points
+    from .carfree import trail_options
+    from .explain import explain_route
+    from .routing import build_route, route_points, snap_points
 
     rg = get_graph()
-    pts = [(p[0], p[1]) for p in body.points]
-    if body.close_loop:
-        pts.append((rg.settings.home_lat, rg.settings.home_lon))
-    if len(pts) < 2:
-        raise HTTPException(400, "need at least two points")
-    from .explain import explain_route
-
     prefs = _prefs(body.prefs)
-    r = route_points(rg, pts, prefs)
-    if r is None:
-        raise HTTPException(422, "no route between those points")
+    if body.path is not None:
+        # an applied car-free option (or any exact route): re-validated and recomputed here,
+        # nothing the client sent about it is trusted
+        idx = [rg.node_index.get(int(n)) for n in body.path]
+        edges = []
+        for a, b in zip(idx[:-1], idx[1:], strict=True):
+            e = rg._best.get((a, b)) if a is not None and b is not None else None
+            if e is None:
+                raise HTTPException(409, "This route is out of date; plan it again.")
+            edges.append(e)
+        protect = {rg.node_index[int(n)] for n in body.protect if int(n) in rg.node_index}
+        protect &= set(idx)
+        r = build_route(rg, edges, prefs, protect=sorted(protect))
+        name = body.name or f"Route {r.distance_mi:.1f} mi"
+    else:
+        pts = [(p[0], p[1]) for p in body.points]
+        if body.close_loop:
+            pts.append((rg.settings.home_lat, rg.settings.home_lon))
+        if len(pts) < 2:
+            raise HTTPException(400, "need at least two points")
+        r = route_points(rg, pts, prefs)
+        if r is None:
+            raise HTTPException(422, "no route between those points")
+        # the tapped via-points: a car-free option never skips one
+        protect = set(snap_points(rg, pts)[1:-1])
+        r.extra["protect"] = [int(rg.node_ids[n]) for n in sorted(protect)]
+        name = None
+    opts = trail_options(rg, r, prefs, protect_nodes=protect)
     d = r.to_dict()
-    d["name"] = f"Manual route {d['distance_mi']:.1f} mi"
-    d["explain"] = explain_route(rg, r, prefs)
+    d["name"] = name or f"Manual route {d['distance_mi']:.1f} mi"
+    d["trail_options"] = opts
+    d["explain"] = explain_route(rg, r, prefs, options=opts["options"])
     return d
 
 
 @app.post("/loops")
 def loops(body: LoopsIn) -> dict:
-    from .loops import LoopRequest, generate
+    from .loops import LoopRequest, carfree_hint, generate
 
     rg = get_graph()
     req = LoopRequest.from_dict(body.model_dump())
     prefs = _prefs(body.prefs)
     cands = generate(rg, req, prefs)
-    return {"candidates": cands, "request": body.model_dump()}
+    return {
+        "candidates": cands,
+        "request": body.model_dump(),
+        "carfree_hint": carfree_hint(rg, cands),
+    }
 
 
 @app.post("/gpx")
@@ -258,7 +297,19 @@ def edge_info(eid: str) -> dict:
     if not idxs:
         raise HTTPException(404, "unknown edge")
     d = rg.edge_data(idxs[0])
+    from .carfree import EdgeCF, cf_key, label
+
+    e = rg.cf_info.get(cf_key(d)) or EdgeCF()
     return {
+        "carfree": {
+            "cls": e.cls,
+            "label": label(rg.cf_cfg, e.cls) if e.cls >= 1 else None,
+            "reason": e.reason,
+            "unverified": e.unverified,
+            "sidepath": e.sidepath,
+            "agency": e.agency,
+            "closed_reason": rg.closed_reason[idxs[0]] if e.cls == -2 else None,
+        },
         "eid": eid,
         "name": d.get("name"),
         "ref": d.get("ref"),
@@ -560,7 +611,10 @@ def library_match(entry_id: str, body: MatchIn | None = None) -> dict:
             f"none of this track is on the mapped roads (the map covers "
             f"{rg.G.graph.get('radius_miles', rg.settings.radius_miles):g} mi around home)",
         )
+    from .carfree import trail_options
+
     md = m.to_dict()
+    opts = trail_options(rg, m.route, prefs)
     d = m.route.to_dict()
     d.update(
         {
@@ -570,7 +624,8 @@ def library_match(entry_id: str, body: MatchIn | None = None) -> dict:
             "date": entry.get("date"),
             "source": entry["source"],
             "match": md,
-            "explain": explain_route(rg, m.route, prefs, match=md),
+            "trail_options": opts,
+            "explain": explain_route(rg, m.route, prefs, match=md, options=opts["options"]),
         }
     )
     return d

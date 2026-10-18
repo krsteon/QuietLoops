@@ -111,3 +111,56 @@ def test_route_and_loops_are_explained(client, settings):
         assert n["text"].startswith("Mile ") and n["from_m"] <= n["to_m"]
     cand = client.post("/loops", json={"distance_mi": 5, "n": 1}).json()["candidates"][0]
     assert "LTS 1–2" in cand["explain"]["summary"]
+
+
+def test_route_by_path_round_trips_the_stats(client, settings):
+    home = [settings.home_lat, settings.home_lon]
+    body = {"points": [home, [41.0078, -74.3380]], "close_loop": True}
+    a = client.post("/route", json=body).json()
+    assert a["path"] and "trail_options" in a and "protect" in a
+    b = client.post("/route", json={"path": a["path"], "name": "Again"})
+    assert b.status_code == 200, b.text
+    b = b.json()
+    assert b["name"] == "Again"
+    for k in ("distance_mi", "gain_ft", "miles_by_lts", "carfree_miles", "closed_miles", "eids"):
+        assert a[k] == b[k], k
+
+
+def test_route_by_path_rejects_stale_and_bad_input(client, settings):
+    home = [settings.home_lat, settings.home_lon]
+    path = client.post("/route", json={"points": [home, [41.0078, -74.3380]]}).json()["path"]
+    # a node pair that is not an edge (the route skips a node): out of date -> 409
+    bad = [path[0], path[2], *path[3:]] if len(path) > 3 else [path[0], 1]
+    r = client.post("/route", json={"path": bad})
+    assert r.status_code == 409 and "out of date" in r.json()["detail"]
+    assert client.post("/route", json={"path": [1, 2]}).status_code == 409
+    both = {"points": [home, home], "path": path}
+    assert client.post("/route", json=both).status_code == 422
+    assert client.post("/route", json={}).status_code == 422
+    assert client.post("/route", json={"path": path, "name": "x" * 121}).status_code == 422
+
+
+def test_carfree_preference_is_validated(client, settings):
+    home = [settings.home_lat, settings.home_lon]
+    for v in (-0.1, 1.5):
+        body = {"points": [home, [41.0078, -74.3380]], "prefs": {"carfree": v}}
+        assert client.post("/route", json=body).status_code == 422
+    assert (
+        client.post("/loops", json={"distance_mi": 5, "prefs": {"carfree": 2}}).status_code == 422
+    )
+
+
+def test_loops_carry_carfree_stats_and_options(client):
+    r = client.post("/loops", json={"distance_mi": 5, "n": 2, "prefs": {"carfree": 0.5}})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert "carfree_hint" in data
+    for c in data["candidates"]:
+        assert "carfree_miles" in c and "carfree_by_class" in c and "trails" in c
+        assert set(c["trail_options"]) >= {"options", "nearest"}
+
+
+def test_edge_info_has_carfree(client, rg):
+    eid = str(rg.eid[0])
+    cf = client.get(f"/edge/{eid}").json()["carfree"]
+    assert set(cf) >= {"cls", "label", "reason", "unverified", "sidepath", "agency"}
