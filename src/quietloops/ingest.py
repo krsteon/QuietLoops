@@ -54,8 +54,58 @@ TAG_COLUMNS = [
     "sidewalk",
     "tracktype",
     "width",
+    # car-free classification (carfree.py): access to cars, MTB / hiking grades, trail state
+    "motor_vehicle",
+    "vehicle",
+    "segregated",
+    "mtb:scale",
+    "mtb:scale:imba",
+    "sac_scale",
+    "smoothness",
+    "informal",
+    "trail_visibility",
+    "operator",
+    "footway",
 ]
-EXTRA_ATTRIBUTES = ["cycleway:left", "cycleway:right", "cycleway:both", "shoulder"]
+# tags pyrosm does not read as columns by default (motor_vehicle, segregated, smoothness and
+# footway already are; listing them again would duplicate the column)
+EXTRA_ATTRIBUTES = [
+    "cycleway:left",
+    "cycleway:right",
+    "cycleway:both",
+    "shoulder",
+    "vehicle",
+    "mtb:scale",
+    "mtb:scale:imba",
+    "sac_scale",
+    "informal",
+    "trail_visibility",
+    "operator",
+]
+# lifted from pyrosm's `tags` JSON when the column is missing
+TAGS_JSON_KEYS = [
+    "shoulder",
+    "cycleway:left",
+    "cycleway:right",
+    "cycleway:both",
+    "parking:both",
+    "parking:lane:both",
+    "smoothness",
+    "motor_vehicle",
+    "vehicle",
+    "segregated",
+    "mtb:scale",
+    "mtb:scale:imba",
+    "sac_scale",
+    "informal",
+    "trail_visibility",
+    "operator",
+    "footway",
+    "bicycle",
+    "foot",
+    "access",
+    "tracktype",
+]
 # edges whose values differ on any of these must not be merged by simplification
 DIFFER_ATTRS = [
     "highway",
@@ -70,6 +120,15 @@ DIFFER_ATTRS = [
     "bicycle",
     "access",
     "service",
+    # a rail-trail must never be merged into the singletrack it meets (no width: noisy)
+    "foot",
+    "segregated",
+    "mtb:scale",
+    "sac_scale",
+    "smoothness",
+    "tracktype",
+    "informal",
+    "motor_vehicle",
 ]
 
 
@@ -147,15 +206,7 @@ def _merge_tags_json(data: dict) -> None:
         extra = json.loads(raw)
     except json.JSONDecodeError:
         return
-    for k in (
-        "shoulder",
-        "cycleway:left",
-        "cycleway:right",
-        "cycleway:both",
-        "parking:both",
-        "parking:lane:both",
-        "smoothness",
-    ):
+    for k in TAGS_JSON_KEYS:
         if k in extra and data.get(k) is None:
             data[k] = extra[k]
 
@@ -280,10 +331,16 @@ def annotate(G: nx.MultiDiGraph, settings: Settings, rules: dict) -> None:
         d["bearing_end"] = _bearing(coords[-2], coords[-1])
         d["ban_ids"] = []
         d["ban_mult"] = 1.0
+        # OSM keys with colons are stored under python-friendly names
+        for osm_key, attr in RENAMED_ATTRS.items():
+            if osm_key in d:
+                d[attr] = _clean(d.pop(osm_key))
         for key in list(d.keys()):
             if key not in KEEP_EDGE_ATTRS:
                 d.pop(key)
 
+
+RENAMED_ATTRS = {"mtb:scale": "mtb_scale", "mtb:scale:imba": "mtb_scale_imba"}
 
 KEEP_EDGE_ATTRS = {
     "osmid",
@@ -318,6 +375,22 @@ KEEP_EDGE_ATTRS = {
     "max_grade",
     "elev",
     "length",
+    # access + trail tags for the car-free classification (carfree.py)
+    "bicycle",
+    "foot",
+    "access",
+    "motor_vehicle",
+    "vehicle",
+    "segregated",
+    "tracktype",
+    "smoothness",
+    "sac_scale",
+    "informal",
+    "trail_visibility",
+    "operator",
+    "footway",
+    "mtb_scale",
+    "mtb_scale_imba",
 }
 
 
