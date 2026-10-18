@@ -1,5 +1,6 @@
-/* QuietLoops frontend: MapLibre map + loop panel + manual via-points + route card
-   + trails & routes browse layer + "Open this view in…" link-outs. */
+/* QuietLoops frontend: MapLibre map + loop panel + manual via-points + route card with
+   "What to expect" + trails & routes browse layer + "Open this view in…" link-outs
+   + personal route library (import files / links, match, explain). */
 (function () {
   "use strict";
 
@@ -29,6 +30,8 @@
       abort: null,
     },
     linkouts: [],
+    library: { entries: [], bookmarks: [], connectors: {} },
+    imports: 0,           // completed imports (for the Playwright script)
   };
   // per-browser conveniences only; the page works the same when storage is unavailable
   function remember(key, value) { try { localStorage.setItem("ql." + key, JSON.stringify(value)); } catch (e) { /* ignore */ } }
@@ -172,6 +175,9 @@
     // the drawn route is coloured by LTS class like the stress layer; a dark casing
     // separates it from the thinner roads underneath, banned stretches are dashed
     addBrowseLayers();
+    // "What to expect" highlight: a glow under the route for a stretch, a ring for a point
+    map.addSource("route-hl", { type: "geojson", data: empty });
+    map.addLayer({ id: "route-hl-line", type: "line", source: "route-hl", filter: ["==", ["geometry-type"], "LineString"], layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#ffd400", "line-width": 20, "line-opacity": 0.85 } });
     map.addLayer({ id: "route-casing", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#1b2a4a", "line-width": 10, "line-opacity": 0.9 } });
     map.addLayer({
       id: "route-line", type: "line", source: "route",
@@ -182,6 +188,7 @@
       },
     });
     map.addLayer({ id: "route-banned", type: "line", source: "route", filter: ["==", ["get", "banned"], true], layout: { "line-cap": "butt" }, paint: { "line-color": "#fff", "line-width": 2, "line-dasharray": [1, 2] } });
+    map.addLayer({ id: "route-hl-point", type: "circle", source: "route-hl", filter: ["==", ["geometry-type"], "Point"], paint: { "circle-radius": 13, "circle-color": "rgba(255,212,0,0.35)", "circle-stroke-color": "#1b2a4a", "circle-stroke-width": 3 } });
     // road names along every road, drawn above the route so they stay readable
     map.addLayer({
       id: "road-labels", type: "symbol", source: "stress", minzoom: 13.5,
@@ -201,6 +208,7 @@
     await loadConfig();
     await loadBans();
     initBrowse();
+    initLibrary();
     map.on("click", "stress-line", onRoadClick);
     map.on("mouseenter", "stress-line", () => (map.getCanvas().style.cursor = "pointer"));
     map.on("mouseleave", "stress-line", () => (map.getCanvas().style.cursor = ""));
@@ -348,13 +356,15 @@
     const segs = route && route.segments && route.segments.length ? route.segments : (route ? [{ lts: 0, banned: false, coords: route.geometry }] : []);
     const fc = { type: "FeatureCollection", features: segs.map((s) => ({ type: "Feature", geometry: { type: "LineString", coordinates: s.coords }, properties: { lts: s.lts, banned: s.banned } })) };
     map.getSource("route").setData(fc);
+    map.getSource("route-hl").setData(empty);
     renderRouteCard(route);
     if (route && opts && opts.fit) fitRoute(route);
   }
-  function fitRoute(route) {
-    const b = route.geometry.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(route.geometry[0], route.geometry[0]));
+  function fitRoute(route) { fitCoords(route.geometry); }
+  function fitCoords(coords, maxZoom) {
+    const b = coords.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(coords[0], coords[0]));
     const wide = window.innerWidth >= 900;
-    map.fitBounds(b, { padding: wide ? 60 : { top: 70, bottom: window.innerHeight * 0.48, left: 30, right: 30 }, duration: 500 });
+    map.fitBounds(b, { padding: wide ? 60 : { top: 70, bottom: window.innerHeight * 0.48, left: 30, right: 30 }, duration: 500, maxZoom: maxZoom || 18 });
   }
 
   function renderRouteCard(r) {
@@ -375,14 +385,56 @@
     if (r.crossings) extras.push(`${r.crossings} major-road crossings`);
     if (r.repeated_fraction > 0.05) extras.push(`${Math.round(r.repeated_fraction * 100)}% repeated roads`);
     if (r.reasons) extras.push(r.reasons.join(" · "));
+    if (r.match) extras.push(`track matched ${Math.round(r.match.quality * 100)}% (${r.match.matched_mi} of ${r.match.track_mi} mi)`);
     $("r-extra").textContent = extras.join(" · ");
+    renderExpect(r);
     renderProfile(r.profile);
     const turns = r.turns.filter((t) => t.type !== "finish");
     $("turns-summary").textContent = `Turns (${r.turn_count})`;
     $("turns").innerHTML = turns.map((t) => `<li><span class="at">${t.at_mi.toFixed(1)} mi</span><span class="dir">${t.type === "start" ? "Start on" : t.type}</span><span>${t.name} <span style="color:#6b6b70">(${t.distance_mi.toFixed(1)} mi)</span></span></li>`).join("")
-      + `<li><span class="at">${r.distance_mi.toFixed(1)} mi</span><span class="dir">finish</span><span>back home</span></li>`;
+      + `<li><span class="at">${r.distance_mi.toFixed(1)} mi</span><span class="dir">finish</span><span>${r.library_id ? "end of the track" : "back home"}</span></li>`;
     $("export-gpx").onclick = () => exportGpx(r);
     $("fit-route").onclick = () => fitRoute(r);
+  }
+
+  // ---------- What to expect ----------
+  function renderExpect(r) {
+    const ex = r.explain;
+    $("r-expect").style.display = ex ? "block" : "none";
+    if (!ex) return;
+    $("r-expect-sum").textContent = ex.summary;
+    const list = $("r-expect-list");
+    list.innerHTML = "";
+    if (!ex.notes.length) list.innerHTML = '<li class="sev-info">Nothing to flag: quiet roads, no notable climbs or crossings.</li>';
+    ex.notes.forEach((n) => {
+      const li = document.createElement("li");
+      li.className = "sev-" + n.severity;
+      li.dataset.kind = n.kind;
+      li.textContent = n.text;
+      li.addEventListener("click", () => {
+        list.querySelectorAll("li").forEach((x) => x.classList.toggle("on", x === li));
+        highlightNote(r, n);
+      });
+      list.appendChild(li);
+    });
+    $("r-expect-hint").style.display = ex.notes.length ? "block" : "none";
+  }
+  // route.profile[i][0] is the distance along the route at route.geometry[i]
+  function stretchCoords(r, n) {
+    const out = [];
+    (r.profile || []).forEach((p, i) => { if (p[0] >= n.from_m - 1 && p[0] <= n.to_m + 1 && r.geometry[i]) out.push(r.geometry[i]); });
+    return out;
+  }
+  function highlightNote(r, n) {
+    const coords = n.to_m - n.from_m > 20 ? stretchCoords(r, n) : [];
+    const src = map.getSource("route-hl");
+    if (coords.length >= 2) {
+      src.setData({ type: "Feature", geometry: { type: "LineString", coordinates: coords }, properties: {} });
+      fitCoords(coords, 16.5);
+    } else if (n.lon != null) {
+      src.setData({ type: "Feature", geometry: { type: "Point", coordinates: [n.lon, n.lat] }, properties: {} });
+      fitCoords([[n.lon, n.lat]], 16);
+    }
   }
 
   function renderProfile(profile) {
@@ -529,9 +581,10 @@
   // ---------- trails & routes browse layer ----------
   const BIKE_COLORS = { yes: "#00695c", unverified: "#b26a00", no: "#5f6368", restricted: "#b71c1c" };
   const BIKE_LABELS = { yes: "Bikes allowed", unverified: "Bike use not stated by the source", no: "No bikes", restricted: "Restricted / permit only" };
-  const KIND_LABELS = { trail: "Trails", designated_route: "Signed bike routes (OpenStreetMap)", tour: "NJDOT touring routes" };
-  const KIND_ONE = { trail: "Trail", designated_route: "Bike route", tour: "Touring route" };
-  const BROWSE_LINES = ["browse-no", "browse-unverified", "browse-restricted", "browse-yes"];
+  const KIND_LABELS = { trail: "Trails", designated_route: "Signed bike routes (OpenStreetMap)", tour: "NJDOT touring routes", library: "My library" };
+  const KIND_ONE = { trail: "Trail", designated_route: "Bike route", tour: "Touring route", own_ride: "Ride I did", saved_route: "Saved route", club_route: "Club route" };
+  const LIB_COLORS = { own_ride: "#6a1b9a", saved_route: "#3949ab", club_route: "#ad1457" };
+  const BROWSE_LINES = ["browse-no", "browse-unverified", "browse-restricted", "browse-yes", "browse-library"];
 
   function addBrowseLayers() {
     const width = (lo, mid, hi) => ["interpolate", ["linear"], ["zoom"], 10, lo, 14, mid, 17, hi];
@@ -556,6 +609,12 @@
     line("browse-unverified", "unverified", { dash: [2, 1.4] });
     line("browse-restricted", "restricted", { dash: [0.8, 1.2] });
     line("browse-yes", "yes");
+    // the rider's own imported tracks (source "library"), coloured by kind
+    map.addLayer({
+      id: "browse-library", type: "line", source: "browse", filter: ["==", ["get", "source"], "library"],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": ["match", ["get", "kind"], "own_ride", LIB_COLORS.own_ride, "club_route", LIB_COLORS.club_route, LIB_COLORS.saved_route], "line-width": width(1.6, 3.4, 5), "line-opacity": 0.85 },
+    });
     map.addLayer({
       id: "browse-selected", type: "line", source: "browse", filter: ["==", ["get", "id"], ""],
       layout: { "line-cap": "round", "line-join": "round" },
@@ -610,10 +669,9 @@
     box.innerHTML = "";
     if (!b.sources.built) {
       box.innerHTML = `<p class="hint">No trail data yet: run <code>make layers</code> (or <code>make build</code>) and reload.</p>`;
-      return;
     }
-    ["trail", "designated_route", "tour"].forEach((kind) => {
-      const srcs = b.sources.sources.filter((s) => s.kind === kind && s.enabled);
+    ["trail", "designated_route", "tour", "library"].forEach((kind) => {
+      const srcs = b.sources.sources.filter((s) => s.kind === kind && s.enabled && (kind !== "library" || s.count > 0));
       if (!srcs.length) return;
       const h = document.createElement("h3");
       h.textContent = KIND_LABELS[kind] || kind;
@@ -690,7 +748,7 @@
   function renderBrowseStatus() {
     const b = state.browse;
     let msg = "Trails & routes are hidden.";
-    if (b.on && b.sources && !b.sources.built) msg = "No trail data built yet (make layers).";
+    if (b.on && b.sources && !browseReady()) msg = "No trail data built yet (make layers).";
     else if (b.on) msg = `${b.shown} trail/route lines in view${b.truncated ? " (zoom in for all)" : ""}. Tap a line for details.`;
     $("browse-status").textContent = msg;
   }
@@ -702,9 +760,12 @@
     b.timer = setTimeout(loadBrowse, 300);
   }
 
+  // something to draw: the built layers, or at least the rider's own library
+  function browseReady() { const s = state.browse.sources; return !!s && (s.built || s.library_count > 0); }
+
   async function loadBrowse() {
     const b = state.browse;
-    if (!b.on || !b.sources || !b.sources.built) return;
+    if (!b.on || !browseReady()) return;
     const srcs = enabledSources().map((s) => s.id);
     if (b.abort) b.abort.abort();
     if (!srcs.length) { map.getSource("browse").setData(empty); b.shown = 0; renderBrowseStatus(); return; }
@@ -742,10 +803,24 @@
     const p = e.point, pad = 8;
     const hits = map.queryRenderedFeatures([[p.x - pad, p.y - pad], [p.x + pad, p.y + pad]], { layers: BROWSE_LINES });
     if (!hits.length) return;
-    // prefer designated routes / tours over trails when lines overlap
-    const rank = { tour: 0, designated_route: 1, trail: 2 };
-    hits.sort((a, b) => (rank[a.properties.kind] ?? 3) - (rank[b.properties.kind] ?? 3));
-    showTrailCard(hits[0].properties, e.lngLat);
+    // the rider's own tracks first, then designated routes / tours over trails
+    const rank = { own_ride: 0, saved_route: 0, club_route: 0, tour: 1, designated_route: 2, trail: 3 };
+    hits.sort((a, b) => (rank[a.properties.kind] ?? 4) - (rank[b.properties.kind] ?? 4));
+    if (hits[0].properties.source === "library") showLibraryCard(hits[0].properties, e.lngLat);
+    else showTrailCard(hits[0].properties, e.lngLat);
+  }
+
+  function showLibraryCard(p, lngLat) {
+    closeTrailPopup();
+    map.setFilter("browse-selected", ["==", ["get", "id"], p.id]);
+    const meta = [KIND_ONE[p.kind] || p.kind, p.date, (p.length_m / 1609.344).toFixed(1) + " mi"].filter(Boolean).map(esc).join(" · ");
+    const html = `<div class="trail-card"><b>${esc(p.name)}</b>
+      <div class="meta">${meta}</div>
+      <div class="src">My library (imported from ${esc(p.origin)})</div>
+      <button class="plan-loop">What to expect</button></div>`;
+    trailPopup = new maplibregl.Popup({ closeButton: true, maxWidth: "270px" }).setLngLat(lngLat).setHTML(html).addTo(map);
+    trailPopup.on("close", () => { if (map.getLayer("browse-selected")) map.setFilter("browse-selected", ["==", ["get", "id"], ""]); });
+    trailPopup.getElement().querySelector("button.plan-loop").addEventListener("click", () => { closeTrailPopup(); matchLibrary(p.library_id); });
   }
 
   function showTrailCard(p, lngLat) {
@@ -844,6 +919,132 @@
   }
   function closeLinkouts() { $("linkout-sheet").classList.remove("on"); }
 
+  // ---------- personal route library ----------
+  const KIND_TEXT = { own_ride: "ride I did", saved_route: "saved route", club_route: "club route" };
+
+  function initLibrary() {
+    $("import-file").addEventListener("change", (e) => { importFiles([...e.target.files]); e.target.value = ""; });
+    $("import-url-go").addEventListener("click", importUrl);
+    $("import-url").addEventListener("keydown", (e) => { if (e.key === "Enter") importUrl(); });
+    // desktop: drop files anywhere on the page (the Library tab opens to show progress)
+    let depth = 0;
+    const hasFiles = (e) => e.dataTransfer && [...(e.dataTransfer.types || [])].includes("Files");
+    window.addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; depth++; document.body.classList.add("dragging"); });
+    window.addEventListener("dragleave", () => { depth = Math.max(0, depth - 1); if (!depth) document.body.classList.remove("dragging"); });
+    window.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
+    window.addEventListener("drop", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      document.body.classList.remove("dragging");
+      showTab("library");
+      importFiles([...e.dataTransfer.files]);
+    });
+    loadLibrary();
+  }
+
+  async function loadLibrary() {
+    try { state.library = await (await api("/library")).json(); } catch (e) { return; }
+    renderLibrary();
+  }
+
+  function renderLibrary() {
+    const lib = state.library, box = $("lib-list");
+    $("lib-count").textContent = lib.entries.length ? `(${lib.entries.length})` : "";
+    box.innerHTML = lib.entries.length ? "" : '<p class="hint">Nothing imported yet.</p>';
+    lib.entries.forEach((en) => {
+      const div = document.createElement("div");
+      div.className = "lib-item";
+      div.dataset.id = en.id;
+      const when = en.date ? esc(en.date) + " · " : "";
+      div.innerHTML = `<div class="title"><span>${esc(en.name)}</span><span>${(en.length_m / 1609.344).toFixed(1)} mi</span></div>
+        <div class="stats">${when}<span class="kind-badge ${esc(en.kind)}">${esc(KIND_TEXT[en.kind] || en.kind)}</span> · ${esc(en.source)}</div>
+        <div class="popup-actions"><button data-a="explain">What to expect</button><button data-a="del" class="del" title="Delete from the library" aria-label="Delete">Delete</button></div>`;
+      div.querySelector(".title").addEventListener("click", () => matchLibrary(en.id));
+      div.querySelector('[data-a="explain"]').addEventListener("click", () => matchLibrary(en.id));
+      div.querySelector('[data-a="del"]').addEventListener("click", () => deleteLibrary(en));
+      box.appendChild(div);
+    });
+    $("bm-title").style.display = lib.bookmarks.length ? "block" : "none";
+    $("bm-list").innerHTML = lib.bookmarks.map((b) => {
+      const url = safeUrl(b.url);
+      return `<div class="bm"><b>${esc(b.site)}</b> · ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(b.url)}</a>` : esc(b.url)} <button class="small" data-del="${esc(b.id)}">Remove</button></div>`;
+    }).join("");
+    $("bm-list").querySelectorAll("button[data-del]").forEach((btn) => btn.addEventListener("click", () => deleteLibrary({ id: btn.dataset.del, name: "this link" })));
+  }
+
+  function importStatus(msg) { $("import-status").textContent = msg; }
+
+  async function importFiles(files) {
+    if (!files.length) return;
+    const kind = $("import-kind").value;
+    const lines = [];
+    busy(true, "Importing…");
+    try {
+      for (const f of files) {
+        importStatus(`Importing ${f.name}…`);
+        const q = new URLSearchParams({ filename: f.name });
+        if (kind) q.set("kind", kind);
+        try {
+          const r = await fetch("/library/import?" + q, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: f });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(d.detail || r.statusText);
+          lines.push(`${f.name}: ${d.summary}`);
+        } catch (e) { lines.push(`${f.name}: ${e.message}`); }
+      }
+    } finally { busy(false); }
+    importStatus(lines.join("\n"));
+    state.imports += 1;
+    await refreshAfterLibraryChange();
+  }
+
+  async function importUrl() {
+    const url = $("import-url").value.trim();
+    if (!url) return;
+    busy(true, "Adding link…");
+    try {
+      const body = { url };
+      if ($("import-kind").value) body.kind = $("import-kind").value;
+      const d = await (await api("/library/import-url", body)).json();
+      importStatus(d.message || d.status);
+      $("import-url").value = "";
+    } catch (e) { importStatus("Could not add the link: " + e.message); }
+    finally { busy(false); }
+    await refreshAfterLibraryChange();
+  }
+
+  async function deleteLibrary(en) {
+    if (!window.confirm(`Delete ${en.name} from your library?`)) return;
+    try {
+      const r = await fetch("/library/" + encodeURIComponent(en.id), { method: "DELETE" });
+      if (!r.ok) throw new Error(r.statusText);
+      if (state.selected && state.selected.library_id === en.id) showRoute(null);
+    } catch (e) { toast("Could not delete: " + e.message); }
+    await refreshAfterLibraryChange();
+  }
+
+  // the Trails tab shows library tracks too: refresh its counts and the lines in view
+  async function refreshAfterLibraryChange() {
+    await loadLibrary();
+    try {
+      state.browse.sources = await (await api("/browse/sources")).json();
+      renderBrowseChips();
+      renderBrowseStatus();
+      loadBrowse();
+    } catch (e) { /* browse is optional */ }
+  }
+
+  async function matchLibrary(id) {
+    busy(true, "Matching your route to the map…");
+    try {
+      const r = await (await api(`/library/${encodeURIComponent(id)}/match`, { prefs: currentPrefs() })).json();
+      showRoute(r, { fit: true });
+      showTab("route");
+      if (r.match && r.match.gaps && r.match.gaps.length) toast("Part of this track is off the mapped roads; see What to expect.", 4000);
+    } catch (e) { toast("Could not match this route: " + e.message, 5000); }
+    finally { busy(false); }
+  }
+
   // expose for the Playwright script / debugging
-  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab, loadBrowse, showTrailCard, planLoopThrough, openLinkouts, linkoutUrl };
+  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab, loadBrowse, showTrailCard, planLoopThrough, openLinkouts, linkoutUrl, showRoute, loadLibrary, matchLibrary, importFiles, highlightNote };
 })();

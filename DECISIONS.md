@@ -148,3 +148,71 @@ Judgment calls made during the unattended build, newest at the bottom.
     collapsed; the NJDEP "not verified by NJDEP" disclaimer is shown in the Trails tab.
     Overlays (Waymarked cycling/MTB, OSM US trails vector) draw above the stress map; CyclOSM
     is an opaque basemap, so it goes under the stress lines (`position: below_stress`).
+
+Route import + "What to expect" (entry 33 is left for the uncommitted NJ State Park "No" change
+that `config/layers.yaml` already cites):
+
+34. **Personal route library in `data/library/` (gitignored: it is ride history)**: originals
+    stored by sha256 (`originals/<sha256>.<ext>`, zip members unpacked), one `index.json` with
+    id (sha256[:12]), name, source, kind, date, bbox, length_m (EPSG:32618), simplified WGS84
+    lines (3 m Douglas-Peucker in metres). Dedupe is by bytes, so the same ride exported twice
+    by different apps is two entries (no geometric near-duplicate check yet). The location is
+    `[data].library_dir` in settings, stored root-relative so a test copy of Settings with
+    another root gets its own library.
+35. **Import rules**: GPX track segments, TCX `<Track>`s and RWGPS / FIT streams stay separate
+    lines and any jump > 300 m inside a line starts a new one (never a straight-line edge).
+    Kind when not chosen: points with timestamps (GPX), TCX Activities, FIT `activity` and
+    RWGPS trips are `own_ride`; untimed GPX, TCX Courses, FIT `course`, KML and RWGPS routes
+    are `saved_route`; RWGPS collections are `club_route`. Strava archive: only
+    `activities.csv` types in `config/library.yaml` (Ride, E-Bike, Mountain Bike, Gravel,
+    Handcycle, Velomobile); Virtual Ride and every non-cycling type are skipped with a counted
+    reason, as are manual entries and files without GPS points. A TCX activity's name is not
+    read from `<Creator><Name>` (that is the device); the filename or the CSV name is used.
+36. **Ride with GPS connector = explicit, opt-in exception to the "no API keys" rule** (brief
+    rules 4 and 8). The core pipeline (graph, loops, layers, file imports) stays keyless; the
+    connector only runs when the rider puts their own free API key + auth token in
+    `config/secrets.toml` (gitignored; `secrets.example.toml` is committed). Verified from
+    `https://ridewithgps.com/api/v1/openapi.yaml` (2026-10-17): headers `x-rwgps-api-key` and
+    `x-rwgps-auth-token`, `GET /api/v1/routes/{id}.json` -> `{"route": {..., "track_points":
+    [{x: lon, y: lat, e, d}]}}`, `trips/{id}.json` -> `{"trip": ...}`, `collections/{id}.json`
+    -> `{"collection": {routes, trips}}`, `?privacy_code=` for non-public items (kept from the
+    pasted link). Without credentials a RWGPS link becomes a bookmark and the message says to
+    use Export > GPX Track. Strava, Komoot, AllTrails, Garmin Connect and any other link are
+    only bookmarks with an export hint and are never fetched server-side (their terms).
+37. **Ordered map-matching (`matching.py`) instead of extending `gpx.TrackMatcher`**: the old
+    matcher returns an unordered edge set (fine for the fixture tests' miles-by-LTS) but no
+    order, so no turn list, profile or mile markers. The new one reuses `gpx._densify` and the
+    graph's densified edge KD-tree: anchors at the intersections the track passes (within
+    20 m, and an end of the point's own nearest edge so parallel side streets never anchor),
+    edge between adjacent anchors or corridor-weighted Dijkstra (off-track roads x25), an
+    anchor whose hop would be > 2x the track distance + 150 m is skipped (GPS noise behind the
+    rider), and small loops < 150 m are cut. Off-network gaps <= 400 m are routed through;
+    longer ones (outside the 10-mile graph, or a path not in the map) split the result into
+    pieces with a `gap` turn and a note; stats cover the matched part only. Match quality =
+    share of the track length within 25 m of the matched roads. One-way streets are honoured,
+    so riding against one shows as a detour / lower quality. Check on real data: a generated
+    24-mile route re-matched exactly (Jaccard 1.0) with 6 m GPS noise or 60 m point spacing,
+    0.97 with 10 m noise; ~0.4 s per 24 miles.
+38. **Explanation rules (`config/explain.yaml`)**: busy = LTS >= 3 stretches of one road name
+    >= 160 m, keeping quieter bits of the same road shorter than 250 m inside (so "Main Street"
+    is not split by a 100 m lane change; the LTS label then shows the range, e.g. LTS 3-4);
+    banned = every metre, default bans and the rider's own; unpaved >= 100 m with the main
+    surface; crossings use the existing rule (node on a trunk/primary road while the route is
+    not on it) but nodes within 80 m are one crossing (dual carriageways), so the "What to
+    expect" count can be lower than the route card's crossing stat; unnamed `*_link` roads
+    read "a highway ramp". Climbs come from the route profile smoothed over 60 m (end after a
+    6 m drop, >= 15 m gain and >= 3 % average); "max" is the steepest edge max_grade inside,
+    which is noisy (nearest-cell 3DEP). The summary's lead label is chosen on the rounded
+    percentage it shows, so "90 %" never reads "Fairly quiet".
+39. **Uploads are a raw request body + `?filename=`** (no python-multipart dependency), capped
+    at 60 MB (`max_upload_mb`); bigger Strava archives (with photos) go through
+    `make import FILES=...`, which has no cap. Zip members and .gz files are read with a
+    per-file 80 MB decompression cap. The file input has no `accept` filter, because iPhone
+    Safari greys out .gpx/.fit in the Files picker when it does not know their types; the
+    server sniffs the format.
+40. **UI**: a "Library" tab (file picker, drag-and-drop anywhere on desktop, paste-a-link box,
+    list with What to expect / Delete, saved links). The route card's "What to expect" list
+    works for generated, manual and imported routes; tapping a note highlights the stretch
+    (sliced from the route geometry by the note's metres, which match `route.profile`) or the
+    crossing point and zooms there. Library tracks are also a browse source ("My library"
+    chip, indigo / purple / magenta by kind) and win the tap over trails.

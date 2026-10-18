@@ -13,6 +13,8 @@ make layers       # rebuild data/derived/layers.geojson only (~6 s cached); REFR
 make check        # pytest + ruff, must exit 0
 make demo         # ranked 10-mile loop candidates from home
 make serve        # web UI on http://localhost:8000 (open from the phone over Tailscale)
+make import FILES="ride.gpx export_123.zip"   # GPX/FIT/TCX/KML, folders, Strava archive -> data/library
+make library      # list imported routes; `quietloops explain <id>` prints its What to expect
 make screenshot   # Playwright captures into docs/screenshots/
 ```
 
@@ -20,6 +22,9 @@ Home and radius: `config/settings.toml`. Bans: `config/bans.geojson`. LTS rules:
 User road bans/preferences from the UI: `config/user_prefs.json`.
 Trail/route sources and overlays: `config/layers.yaml`; bike-use overrides:
 `config/layer_overrides.yaml`; "Open this view in..." links: `config/linkouts.yaml`.
+Route library / matching: `config/library.yaml`; explanation thresholds: `config/explain.yaml`.
+Optional Ride with GPS connector: copy `config/secrets.example.toml` to `config/secrets.toml`
+(gitignored) and add your own API key + auth token; without it RWGPS links become bookmarks.
 
 Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make build` (re-downloads
 `data/raw`, which is not in git). Claude Code chat history for this project lives in `claude-sync/project`:
@@ -75,7 +80,29 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   generator). "Open this view in..." (map button + Trails tab) opens Strava heatmap, Ride with
   GPS, Trailforks, Komoot, Waymarked, OSM + GPS traces, CyclOSM, Garmin, cycle.travel or
   BRouter at the current view. Source credits follow the enabled layers.
-- **Tests** (`make check`, 105 passed): browse layers (ArcGIS paging + field mapping with a
+- **Route library + "What to expect"** (`library.py`, `matching.py`, `explain.py`): import GPX,
+  FIT, TCX, KML/KMZ, .gz, zips and the Strava archive (cycling activity types only) into
+  `data/library/` (gitignored, deduped by sha256), from the CLI (`make import`) or the UI
+  "Library" tab (file picker that works with iPhone Files, drag-and-drop on desktop, paste a
+  link). Ride with GPS links import through the official API v1 only with the rider's own key
+  in `config/secrets.toml`; every other link is a bookmark with an export hint, never fetched.
+  An imported track is map-matched in order onto the graph (~0.2 s per 10 mi; a generated
+  loop exported as GPX re-matches 100 %) into the same Route stats as generated loops, with
+  match quality and gaps where the track leaves the 10-mile graph. Every route (generated,
+  manual, imported) gets a one-line summary and mile-marked notes: busy stretches by road
+  and LTS with speed limit, banned roads, major crossings, climbs, unpaved, gaps; shown as
+  "What to expect" in the route card (tap a note to highlight the stretch). Library tracks
+  also show in the Trails tab ("My library" chip). Endpoints: `POST /library/import`
+  (raw body + `?filename=`, 60 MB cap), `POST /library/import-url`, `GET /library`,
+  `GET|DELETE /library/{id}`, `POST /library/{id}/match` (503 without a graph); `/route` and
+  `/loops` responses carry `explain`.
+- **Tests** (`make check`, 140 passed, 1 skipped): library parsers (GPX segments, TCX
+  whitespace / missing positions, an in-test FIT encoder, KML/KMZ, gz, zips), dedupe, Strava
+  archive filtering, links (RWGPS without a key, with a fake connector, other sites never
+  fetched), /library API (size cap, 422, 503 without graph, browse bbox), explain notes on a
+  synthetic road (grouping, thresholds from config, mile markers, crossing, summary), ordered
+  matching incl. gaps, and a GPX round trip on the real graph; earlier:
+  browse layers (ArcGIS paging + field mapping with a
   fake fetcher, NJDEP 'U' -> unverified, overrides, KML parse, metric dedupe, cache-first
   build + refresh, /browse validation/filtering/empty, /browse/sources, link-out config); LTS table, tile math, graph connectivity, ban edges,
   one-way directedness, geometry orientation, mirrored gain, crossing connectors, routing
@@ -84,12 +111,22 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   (incl. 422 on bad input). Fixture map-match tests skip because `fixtures/` is empty here.
 - **Screenshots** (`make screenshot`): 01-04 as before, plus 05 trails browse, 06 trail card,
   07 loop through a tapped trail, 08 "Open this view in..." sheet, phone and desktop; the
-  script asserts trail features rendered and every link placeholder was filled.
+  script asserts trail features rendered and every link placeholder was filled. 09 imports a
+  GPX of the first 10-mile loop through the Library tab file picker (asserts the track is
+  drawn by the library layer), 10 matches it and shows What to expect with a tapped note
+  highlighted (asserts match quality > 0.95).
 - **Review**: a fresh subagent reviewed the build against the brief; its three high-severity
   findings (one-way streets, reversed edge geometry, crossing connectors banned) and five
   medium/low ones were fixed and adversarially re-verified (see DECISIONS.md 20–22).
 
 ## What is missing / stubbed
+
+- Library dedupe is by file bytes: the same ride exported by two apps is two entries.
+- Matching honours one-way streets (riding against one shows as a detour / lower quality) and
+  only knows routable graph edges, so rides on trails or paths not in the graph show as gaps.
+- Ride with GPS connector is untested against the live API (no key on this machine); the
+  request format is from the published OpenAPI spec.
+- The library is not yet used to pick "roads I know" for routing (Phase 4 idea).
 
 - Loops through a far must-visit point overshoot the distance (Tourne County Park, 8 mi
   away: first candidate 28.9 mi for a 23-mile target).
@@ -113,8 +150,9 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
 
 ## Next five steps
 
-1. Route explainer for imported rides: map-match a GPX / Ride with GPS route onto the graph
-   and show miles by LTS, banned stretches, trail segments it uses (browse layer) and why.
+1. "Roads I know": mark edges ridden in `own_ride` library entries (the matcher already gives
+   them) as a layer and an optional routing preference; name the browse-layer trails an
+   imported track uses in What to expect; geometric near-duplicate detection on import.
 2. Serve the stress layer as vector tiles (tippecanoe/PMTiles) or split by zoom so the phone
    loads in <2 s; add Protomaps PMTiles basemap for offline use (and local glyphs).
 3. Loop generator: honour far must-visit points closer to the target distance (place the

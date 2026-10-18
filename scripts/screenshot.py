@@ -1,7 +1,8 @@
 """Playwright capture: start the server, load the UI at phone and desktop sizes,
 generate a 10-mile loop, select the first candidate, exercise manual via-points,
 browse the trails & routes layer (tap a trail, plan a loop through it, open the
-"Open this view in..." sheet), and save screenshots to docs/screenshots/.
+"Open this view in..." sheet), import a GPX of the first loop through the Library tab, match
+it and show its "What to expect" notes, and save screenshots to docs/screenshots/.
 
 Run with `make screenshot` (needs `python -m playwright install chromium` once).
 """
@@ -164,7 +165,14 @@ def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
         f"{label}: manual mode has {n_vias} via-points, selected {name!r}"
         f" through {n_snapped} snapped points, route {dist} mi"
     )
+    gpx = page.evaluate(
+        "async () => { const c = window.quietloops.state.candidates[0];"
+        " const r = await fetch('/gpx', {method: 'POST', headers: {'Content-Type':"
+        " 'application/json'}, body: JSON.stringify({route: c, name: c.name})});"
+        " return {name: c.name, text: await r.text()}; }"
+    )
     run_browse(page, label)
+    run_library(page, label, gpx)
     ctx.close()
 
 
@@ -251,6 +259,78 @@ def run_browse(page: Page, label: str) -> None:
     assert not any("{" in u for u in links), links  # every placeholder filled
     print(f"{label}: open-this-view-in lists {len(links)} links")
     page.click("#linkout-close")
+
+
+def run_library(page: Page, label: str, gpx: dict) -> None:
+    """Import a GPX of a generated loop through the file picker, match it, explain it."""
+    page.click("#tab-library")
+    page.wait_for_timeout(300)
+    imports = page.evaluate("window.quietloops.state.imports")
+    page.set_input_files(
+        "#import-file",
+        files=[
+            {
+                "name": gpx["name"] + ".gpx",
+                "mimeType": "application/gpx+xml",
+                "buffer": gpx["text"].encode("utf-8"),
+            }
+        ],
+    )
+    page.wait_for_function(f"window.quietloops.state.imports > {imports}", timeout=60_000)
+    page.wait_for_function(
+        "(n) => window.quietloops.state.library.entries.some(e => e.name === n)",
+        arg=gpx["name"],
+        timeout=10_000,
+    )
+    status = page.inner_text("#import-status")
+    print(f"{label}: import -> {status!r}")
+    assert gpx["name"] in status and "imported" in status, status
+    # the imported track is drawn by the browse layer ("My library") when its area is in view
+    page.evaluate(
+        "(n) => { const q = window.quietloops, e = q.state.library.entries.find(x => x.name === n);"
+        " q.showRoute(null); q.map.fitBounds([[e.bbox[0], e.bbox[1]], [e.bbox[2], e.bbox[3]]],"
+        " {padding: window.innerWidth >= 900 ? 60 : {top: 70, bottom: window.innerHeight * 0.5,"
+        " left: 30, right: 30}, duration: 0}); }",
+        gpx["name"],
+    )
+    page.wait_for_timeout(2500)  # moveend -> /browse -> render
+    drawn = page.evaluate(
+        "window.quietloops.map.queryRenderedFeatures({layers: ['browse-library']}).length"
+    )
+    assert drawn > 0, "the imported track is not drawn on the map"
+    print(f"{label}: library layer renders {drawn} imported-track features")
+    page.locator("#import-status").scroll_into_view_if_needed()
+    page.wait_for_timeout(400)
+    capture(page, "09-library-import", label)
+
+    eid = page.evaluate(
+        "(n) => window.quietloops.state.library.entries.find(e => e.name === n).id", gpx["name"]
+    )
+    page.click(f'.lib-item[data-id="{eid}"] button[data-a="explain"]')
+    page.wait_for_function(
+        f"(window.quietloops.state.selected || {{}}).library_id === '{eid}'"
+        " && document.getElementById('busy').style.display === 'none'",
+        timeout=60_000,
+    )
+    sel = page.evaluate(
+        "(() => { const s = window.quietloops.state.selected;"
+        " return {q: s.match.quality, mi: s.distance_mi, sum: s.explain.summary,"
+        " notes: s.explain.notes.map(n => n.text)}; })()"
+    )
+    assert sel["q"] > 0.95, sel
+    assert page.locator("#r-expect").is_visible()
+    print(f"{label}: matched {sel['mi']} mi, quality {sel['q']}; {sel['sum']}")
+    for n in sel["notes"]:
+        print(f"{label}:   {n}")
+    # tap the first note: the stretch lights up on the map
+    if sel["notes"]:
+        page.click("#r-expect-list li >> nth=0")
+        page.wait_for_timeout(1200)
+        hl = page.evaluate("window.quietloops.map.querySourceFeatures('route-hl').length")
+        assert hl > 0, "tapping a note did not highlight anything"
+    page.locator("#r-expect").scroll_into_view_if_needed()
+    page.wait_for_timeout(500)
+    capture(page, "10-what-to-expect", label)
 
 
 def main() -> None:
