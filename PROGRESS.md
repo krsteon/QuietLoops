@@ -7,7 +7,9 @@ Personal low-stress cycling loop planner for one rider in Butler, NJ. Brief: `do
 ```
 py -3.12 -m venv .venv && .venv/Scripts/python -m pip install -e ".[dev]"   # once
 .venv/Scripts/python -m playwright install chromium                           # once, for screenshots
-make build        # downloads NJ PBF + two USGS 3DEP tiles into data/raw (cached), builds data/derived (~2.5 min)
+make build        # downloads NJ PBF + two USGS 3DEP tiles into data/raw (cached), builds data/derived (~2.5 min),
+                  # then the trail/route layers (a layers failure only logs a warning)
+make layers       # rebuild data/derived/layers.geojson only (~6 s cached); REFRESH=1 re-downloads sources
 make check        # pytest + ruff, must exit 0
 make demo         # ranked 10-mile loop candidates from home
 make serve        # web UI on http://localhost:8000 (open from the phone over Tailscale)
@@ -16,6 +18,8 @@ make screenshot   # Playwright captures into docs/screenshots/
 
 Home and radius: `config/settings.toml`. Bans: `config/bans.geojson`. LTS rules: `config/lts_rules.yaml`.
 User road bans/preferences from the UI: `config/user_prefs.json`.
+Trail/route sources and overlays: `config/layers.yaml`; bike-use overrides:
+`config/layer_overrides.yaml`; "Open this view in..." links: `config/linkouts.yaml`.
 
 Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make build` (re-downloads
 `data/raw`, which is not in git). Claude Code chat history for this project lives in `claude-sync/project`:
@@ -55,16 +59,44 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   sheet on phones, side panel on desktop; map recentres on the configured home. The stress
   layer is fetched once and served gzip-compressed. Playwright script captures both sizes
   and asserts the manual route is a new route through the clicked points.
-- **Tests** (`make check`, 71 passed): LTS table, tile math, graph connectivity, ban edges,
+- **Trails & routes browse layer** (`layers.py`, `make layers`): NJDEP Statewide Trails, NJ
+  State Park Service, Morris County Park Commission and USGS trails (ArcGIS, paged, cached in
+  `data/raw/layers/`), NJDOT touring-guide KMLs and OSM bicycle/mtb route relations from the
+  cached PBF, normalized to one schema (bike_use yes / unverified / no / restricted, metric
+  length), deduped across sources (15 m buffer in EPSG:32618) and written to
+  `data/derived/layers.geojson` for home +- 15 mi: MCPC 1870, NJSP 696, NJDEP 922, USGS 546,
+  OSM routes 11, NJDOT tours 3 features (4048 duplicates dropped). `GET /browse?bbox=` serves
+  features in view (zoom-simplified, 6-dp coords, limit cap, 422 on bad bbox, empty + hint
+  when not built), `GET /browse/sources` the legend metadata, `GET /linkouts` the link list;
+  none of them load the graph. UI "Trails" tab: master toggle, per-source chips with counts,
+  overlay toggles (Waymarked cycling/MTB, CyclOSM, OSM US trails vector), lines coloured by
+  bike status fetched on map move (300 ms debounce); tap a line for a card (source, surface,
+  length, bike status, credit) with "Plan a loop through here" (must-visit point for the loop
+  generator). "Open this view in..." (map button + Trails tab) opens Strava heatmap, Ride with
+  GPS, Trailforks, Komoot, Waymarked, OSM + GPS traces, CyclOSM, Garmin, cycle.travel or
+  BRouter at the current view. Source credits follow the enabled layers.
+- **Tests** (`make check`, 105 passed): browse layers (ArcGIS paging + field mapping with a
+  fake fetcher, NJDEP 'U' -> unverified, overrides, KML parse, metric dedupe, cache-first
+  build + refresh, /browse validation/filtering/empty, /browse/sources, link-out config); LTS table, tile math, graph connectivity, ban edges,
   one-way directedness, geometry orientation, mirrored gain, crossing connectors, routing
   (crossing without violation, via order, stats, user bans, stress cap), loops (count/window/
   bans/speed/out-and-back/dedupe/must-visit), GPX round-trip, track matcher, API endpoints
   (incl. 422 on bad input). Fixture map-match tests skip because `fixtures/` is empty here.
+- **Screenshots** (`make screenshot`): 01-04 as before, plus 05 trails browse, 06 trail card,
+  07 loop through a tapped trail, 08 "Open this view in..." sheet, phone and desktop; the
+  script asserts trail features rendered and every link placeholder was filled.
 - **Review**: a fresh subagent reviewed the build against the brief; its three high-severity
   findings (one-way streets, reversed edge geometry, crossing connectors banned) and five
   medium/low ones were fixed and adversarially re-verified (see DECISIONS.md 20–22).
 
 ## What is missing / stubbed
+
+- Loops through a far must-visit point overshoot the distance (Tourne County Park, 8 mi
+  away: first candidate 28.9 mi for a 23-mile target).
+- Browse-layer source data is cached forever; `make layers REFRESH=1` is manual (NJDEP edits
+  the layer a few times a year). Pequannock override only reaches features with a park field.
+- Ride with GPS and Garmin link-outs open at their own default view (no position parameter);
+  the Komoot and cycle.travel position formats are unverified (DECISIONS.md 29).
 
 - No reference GPX rides were available (`~/Downloads/butler-loops` absent), so the ban
   geometry has not been validated against real rides; the matcher and the test exist.
@@ -81,16 +113,18 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
 
 ## Next five steps
 
-1. Serve the stress layer as vector tiles (tippecanoe/PMTiles) or split by zoom so the phone
-   loads in <2 s; add Protomaps PMTiles basemap for offline use.
-2. Copy the seven `butler-loop-*.gpx` rides into `fixtures/` and run `make check`; tune
-   `config/lts_rules.yaml` / `bans.geojson` from any failures.
-3. Expose `morning_commute` and `avoid_unpaved` in the UI; add the NJDOT AADT join as an
-   optional stress input (Phase 4.1).
-4. Smooth the elevation profile (moving average over ~50 m) before computing max grade and
-   rendering; show grade coloring on the drawn route.
-5. Loop quality: penalize left turns onto LTS 3–4 roads and count only true crossings
-   (route continues on the other side of the major road). Consider igraph/contraction if
-   the 25-mile radius is used (build is ~2.5 min at 10 mi; routing scales with graph size).
+1. Route explainer for imported rides: map-match a GPX / Ride with GPS route onto the graph
+   and show miles by LTS, banned stretches, trail segments it uses (browse layer) and why.
+2. Serve the stress layer as vector tiles (tippecanoe/PMTiles) or split by zoom so the phone
+   loads in <2 s; add Protomaps PMTiles basemap for offline use (and local glyphs).
+3. Loop generator: honour far must-visit points closer to the target distance (place the
+   other vias relative to the must-visit point rather than home); penalize left turns onto
+   LTS 3-4 and count only true major-road crossings.
+4. Copy the seven `butler-loop-*.gpx` rides into `fixtures/` and run `make check`; tune
+   `config/lts_rules.yaml` / `bans.geojson` from any failures. Expose `morning_commute` and
+   `avoid_unpaved` in the UI; NJDOT AADT join (Phase 4.1).
+5. Browse layers: snap trail endpoints to the graph so bike-legal trails (yes) can become
+   routable connectors, and add a "refresh if older than N days" option for the cached
+   sources.
 
 Future option (logged, not planned for this run): GraphHopper/Docker for routing.

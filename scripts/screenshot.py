@@ -1,6 +1,7 @@
 """Playwright capture: start the server, load the UI at phone and desktop sizes,
 generate a 10-mile loop, select the first candidate, exercise manual via-points,
-and save screenshots to docs/screenshots/.
+browse the trails & routes layer (tap a trail, plan a loop through it, open the
+"Open this view in..." sheet), and save screenshots to docs/screenshots/.
 
 Run with `make screenshot` (needs `python -m playwright install chromium` once).
 """
@@ -163,7 +164,93 @@ def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
         f"{label}: manual mode has {n_vias} via-points, selected {name!r}"
         f" through {n_snapped} snapped points, route {dist} mi"
     )
+    run_browse(page, label)
     ctx.close()
+
+
+# Tourne County Park: dense, bike-legal (mountain bike) county trails ~6.5 mi from home,
+# centred a little south so the park sits above the phone's bottom sheet
+TRAILS_VIEW = {"center": [-74.440, 40.902], "zoom": 14.0}
+
+# a trail vertex that is on screen and not under the bottom sheet / side panel, as canvas px
+FIND_TRAIL_JS = """(layers) => {
+  const m = window.quietloops.map, c = m.getCanvas(), r = c.getBoundingClientRect();
+  const W = c.clientWidth, H = c.clientHeight;
+  const panel = document.getElementById('panel').getBoundingClientRect();
+  const maxY = (window.innerWidth >= 900 ? H : Math.min(H, panel.top - r.top)) - 40;
+  const feats = m.queryRenderedFeatures([[40, 90], [W - 60, maxY]], {layers});
+  for (const f of feats) {
+    const g = f.geometry;
+    const lines = g.type === 'MultiLineString' ? g.coordinates : [g.coordinates];
+    for (const line of lines) {
+      const mid = line[Math.floor(line.length / 2)];
+      const p = m.project(mid);
+      if (p.x > 40 && p.x < W - 60 && p.y > 90 && p.y < maxY)
+        return {x: r.left + p.x, y: r.top + p.y, name: f.properties.name, n: feats.length};
+    }
+  }
+  return null;
+}"""
+
+
+def run_browse(page: Page, label: str) -> None:
+    page.evaluate(
+        "window.quietloops.state.vias.forEach(v => v.marker.remove());"
+        "window.quietloops.state.vias = []"
+    )
+    page.click("#tab-trails")
+    page.wait_for_timeout(300)
+    if not page.evaluate("window.quietloops.state.browse.on"):
+        page.click("#browse-toggle")
+    loads = page.evaluate("window.quietloops.state.browse.loads")
+    page.evaluate("(v) => window.quietloops.map.jumpTo(v)", TRAILS_VIEW)
+    page.wait_for_function(
+        f"window.quietloops.state.browse.loads > {loads}"
+        " && window.quietloops.state.browse.shown > 0",
+        timeout=30_000,
+    )
+    page.wait_for_timeout(1500)  # tiles + line rendering
+    rendered = page.evaluate(
+        "window.quietloops.map.queryRenderedFeatures({layers: "
+        "['browse-yes', 'browse-unverified', 'browse-no', 'browse-restricted']}).length"
+    )
+    shown = page.evaluate("window.quietloops.state.browse.shown")
+    assert rendered > 0, "browse layer rendered no trail features"
+    print(f"{label}: browse layer drew {shown} features, {rendered} rendered in view")
+    capture(page, "05-trails-browse", label)
+
+    # tap a bike-legal trail -> card -> "Plan a loop through here"
+    hit = page.evaluate(FIND_TRAIL_JS, ["browse-yes"])
+    assert hit, "no bike-legal trail on screen to tap"
+    page.mouse.click(hit["x"], hit["y"])
+    page.wait_for_selector(".trail-card", timeout=10_000)
+    page.wait_for_timeout(500)
+    capture(page, "06-trail-card", label)
+    card = page.inner_text(".trail-card")
+    print(f"{label}: tapped trail {hit['name']!r}; card: {card.splitlines()[0]!r}")
+    page.click(".trail-card button.plan-loop")
+    page.wait_for_function("window.quietloops.state.mustVisit !== null", timeout=5_000)
+    page.wait_for_function(
+        "document.getElementById('busy').style.display === 'none'"
+        " && document.querySelectorAll('.cand').length > 0",
+        timeout=180_000,
+    )
+    page.wait_for_timeout(1200)
+    capture(page, "07-loop-through-trail", label)
+    n = page.evaluate("document.querySelectorAll('.cand').length")
+    first = page.evaluate("window.quietloops.state.candidates[0].distance_mi")
+    print(f"{label}: {n} loop candidates through the trail point, first {first} mi")
+
+    # "Open this view in..." sheet from the map button
+    page.click(".linkout-btn")
+    page.wait_for_selector("#linkout-sheet.on", timeout=5_000)
+    page.wait_for_timeout(300)
+    capture(page, "08-open-this-view-in", label)
+    links = page.eval_on_selector_all("#linkout-list a", "els => els.map(a => a.href)")
+    assert links and all(u.startswith("https://") for u in links), links
+    assert not any("{" in u for u in links), links  # every placeholder filled
+    print(f"{label}: open-this-view-in lists {len(links)} links")
+    page.click("#linkout-close")
 
 
 def main() -> None:

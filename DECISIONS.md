@@ -86,3 +86,65 @@ Judgment calls made during the unattended build, newest at the bottom.
     keyless MapLibre demo glyph server (`demotiles.maplibre.org/font/...`, "Noto Sans
     Regular"; "Open Sans Regular" is not hosted there). Offline use will need local glyphs
     alongside the PMTiles basemap (already a next step).
+24. **Browse layers cover home +- 15 mi** (`[layers].radius_miles` in `config/settings.toml`),
+    wider than the 10-mile routing graph, so scrolling a little past the loop radius still
+    shows trails (e.g. Greenwood Lake, Ringwood). Trail cards outside the routing radius say
+    so and disable "Plan a loop through here".
+25. **Trail sources and dedupe order** (`config/layers.yaml`): Morris County Park Commission
+    (priority 10, the most detailed and the origin of most NJDEP rows here) > NJ State Park
+    Service (20) > NJDEP Statewide Trails (30, a multi-agency compilation) > USGS National
+    Digital Trails (40, mostly a copy of the NJ data). A lower-priority feature is dropped when
+    >= 80 % of its length lies inside a 15 m buffer (EPSG:32618) of strictly higher-priority
+    features of the **same kind**; same-priority sources never dedupe each other, and signed
+    routes / tours are never dropped against trails. MCPC rows with `TrailYN = 'N'` (park
+    roads, driveways, parking lots) are filtered at query time (`where` in the config). Result
+    for the 15-mile area: MCPC 1870, NJSP 696 (5 dropped), NJDEP 922 (1768 dropped), USGS 546
+    (3502 dropped), OSM routes 11, NJDOT tours 3.
+26. **bike_use** = the more permissive of a source's general-bike and mountain-bike flags
+    (yes > unverified > no), so MTB-only park trails show as "bikes allowed (incl. mountain
+    bikes)". NJDEP `U`, USGS null and any unmapped raw value become **unverified, never
+    "no"** (filtering to Y would drop real paths). MCPC `Access` restricted/employee/private
+    -> restricted. NJDEP has 33 segments in the "Pequannock Watershed" (City of Newark
+    water-supply land, permit-only, no bikes) all with BIKING=U; `config/layer_overrides.yaml`
+    marks them restricted. Overrides match normalized properties (park/name/source/source_id),
+    so the USGS copies of those segments (no park field) are not covered; most are deduped.
+27. **Features are clipped to the area**; `length_m` is the in-area length in EPSG:32618 and
+    `full_length_m` keeps the whole length when clipped (statewide routes like High Point to
+    Cape May). OSM relations are read with pyrosm by scanning the whole cached PBF (~3 s) and
+    filtering by intersection, because pyrosm's bbox mode returns relations crossing the edge
+    with incomplete geometry; no new dependency. Every `type=route` relation with
+    `route=bicycle|mtb` is kept whatever its network: 11 reach the 15-mile area (318 in NJ).
+    Waymarked Trails lists more because it also shows New York and super-routes, which the
+    NJ extract cannot build.
+28. **NJDOT tours**: six north-Jersey touring-guide KMLs are listed in the config (fetched from
+    `www.nj.gov`; `dot.nj.gov` answers 403) and cached individually; three reach the area
+    (Campgaw Caper, Greenwood Lake Loop, Washington Rock and Roll). Their note says they were
+    mapped c. 2009-2014. A response that is not XML is never cached.
+29. **"Open this view in..." templates** (`config/linkouts.yaml`): verified from site source or
+    real shared links: Strava Global Heatmap (`?sport=Ride...#zoom/lat/lon`, from a shared
+    link), Trailforks (given), Waymarked Trails (`#?map=z/lat/lon`, from its JS bundle),
+    openstreetmap.org (`#map=z/lat/lon&layers=YG`, OSM.parseHash + wiki layer codes), CyclOSM
+    and BRouter-web (`#map=z/lat/lon/layer`, leaflet-fullHash source). Unverified, but the page
+    opens anyway: Komoot (`/plan/@lat,lon,zz`), cycle.travel (2014 shared links; the site
+    blocks scripted requests). No position parameter: Ride with GPS heatmap and planner, Garmin
+    course creator. `{z}`/`{zi}` are 256-px-tile zooms (MapLibre zoom + 1); `{zgl}` is the
+    GL zoom (Strava). These are plain links, not integrations (brief rule 8): nothing is
+    fetched from or sent to those sites.
+30. **Tap precedence**: in the Manual tab a tap keeps its meaning (road popup: via-point / ban
+    / prefer; otherwise add a via-point), and trail lines are display-only there. In the other
+    tabs a tap within 8 px of a trail line opens its card (tours/routes win over trails when
+    lines overlap). The master toggle defaults **on** and, like the source chips and overlay
+    toggles, is remembered per browser in localStorage (UI convenience only).
+31. **"Plan a loop through here"** sets the tapped point as the loop generator's must-visit
+    point (shown as a green marker and a "Through: <name>" chip with Clear in the Loops tab),
+    raises the distance slider to at least 2.8x the straight-line distance (2 x out, x1.3 road
+    detour) and, when Direction is "Any", sends the bearing towards the point. Known gap: the
+    generator overshoots on far points (Tourne County Park, 8 mi away: 28.9 mi for a 23-mile
+    target).
+32. **Layer styling and credits**: trail lines are coloured by bike_use (dark teal = yes,
+    dashed amber = unverified, grey = no, dotted red = restricted) on a white casing (tinted
+    for signed routes and tours), above the stress/ban layers and under the route. The map's
+    attribution control is rebuilt with the credits of the enabled sources and starts
+    collapsed; the NJDEP "not verified by NJDEP" disclaimer is shown in the Trails tab.
+    Overlays (Waymarked cycling/MTB, OSM US trails vector) draw above the stress map; CyclOSM
+    is an opaque basemap, so it goes under the stress lines (`position: below_stress`).

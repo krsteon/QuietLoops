@@ -1,6 +1,8 @@
 # "Open this view in..." links. The UI fills each template from the current map view and
 # opens it in a new tab; QuietLoops never fetches anything from these sites.
-# Placeholders: {lat} {lon} (5 decimals), {z} (zoom, 1 decimal), {zi} (zoom, integer).
+# Placeholders: {lat} {lon} (5 decimals); {z} / {zi} = zoom in the usual 256-px-tile scale
+# (Leaflet / OpenLayers / openstreetmap.org), 1 decimal / integer; {zgl} = MapLibre/Mapbox GL
+# zoom (512-px tiles, one less than {z} for the same view), 1 decimal.
 # verified: true  = the position format was confirmed from the site's own source code, its
 #                   documentation or real shared links (2026-10-17); see DECISIONS.md 28.
 # verified: false = best guess; the page still opens (at its own default view) if the
@@ -10,8 +12,9 @@ linkouts:
   - id: strava_heatmap
     label: Strava Global Heatmap
     # format from a real shared link (...global-heatmap?sport=...&gColor=purple&gOpacity=100#15.23/62.698895/9.140909,
-    # i.e. #zoom/lat/lon); sport=Ride is Strava's activity name. Higher zooms need a login.
-    url: "https://www.strava.com/maps/global-heatmap?sport=Ride&terrain=false&labels=true&poi=false&cPhotos=false&gColor=purple&gOpacity=100#{z}/{lat}/{lon}"
+    # i.e. #zoom/lat/lon in Mapbox GL zoom); sport=Ride is Strava's activity name. Higher
+    # zooms need a login.
+    url: "https://www.strava.com/maps/global-heatmap?sport=Ride&terrain=false&labels=true&poi=false&cPhotos=false&gColor=purple&gOpacity=100#{zgl}/{lat}/{lon}"
     verified: true
   - id: rwgps_heatmap
     label: Ride with GPS heatmap

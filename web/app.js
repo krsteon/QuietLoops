@@ -1,4 +1,5 @@
-/* QuietLoops frontend: MapLibre map + loop panel + manual via-points + route card. */
+/* QuietLoops frontend: MapLibre map + loop panel + manual via-points + route card
+   + trails & routes browse layer + "Open this view in…" link-outs. */
 (function () {
   "use strict";
 
@@ -16,7 +17,24 @@
     stress: null,         // /stress.geojson FeatureCollection, fetched once on load
     hoverMarker: null,
     busy: 0,
+    mustVisit: null,      // {lat, lon, name} from "Plan a loop through here"
+    browse: {
+      on: true,           // master toggle (remembered per browser)
+      sources: null,      // /browse/sources payload
+      off: new Set(),     // source ids the rider switched off
+      overlays: new Set(),// overlay ids switched on
+      shown: 0,           // features drawn for the current view
+      loads: 0,           // completed /browse fetches (for the Playwright script)
+      timer: null,
+      abort: null,
+    },
+    linkouts: [],
   };
+  // per-browser conveniences only; the page works the same when storage is unavailable
+  function remember(key, value) { try { localStorage.setItem("ql." + key, JSON.stringify(value)); } catch (e) { /* ignore */ } }
+  function recall(key, fallback) {
+    try { const v = localStorage.getItem("ql." + key); return v === null ? fallback : JSON.parse(v); } catch (e) { return fallback; }
+  }
 
   // ---------- helpers ----------
   function toast(msg, ms) {
@@ -41,6 +59,21 @@
       throw new Error(msg);
     }
     return r;
+  }
+  // text from open data sources goes into popups: always escape it
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  function safeUrl(u) { return typeof u === "string" && /^https?:\/\//i.test(u) ? u : null; }
+  function milesBetween(lat1, lon1, lat2, lon2) {
+    const R = 3958.8, r = Math.PI / 180;
+    const a = Math.sin(((lat2 - lat1) * r) / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(((lon2 - lon1) * r) / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(a));
+  }
+  function bearingTo(lat1, lon1, lat2, lon2) {
+    const r = Math.PI / 180, y = Math.sin((lon2 - lon1) * r) * Math.cos(lat2 * r);
+    const x = Math.cos(lat1 * r) * Math.sin(lat2 * r) - Math.sin(lat1 * r) * Math.cos(lat2 * r) * Math.cos((lon2 - lon1) * r);
+    return ((Math.atan2(y, x) / r) + 360) % 360;
   }
   function fmtHills(v) {
     v = parseFloat(v);
@@ -73,10 +106,33 @@
     },
     center: [-74.335, 40.9944], // placeholder; loadConfig() recentres on the configured home
     zoom: 12.5,
-    attributionControl: { compact: true },
+    // our own control (below) so trail-source credits can follow the enabled layers
+    attributionControl: false,
   });
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
   map.addControl(new maplibregl.GeolocateControl({ trackUserLocation: false }), "top-right");
+  // "Open this view in…" as a map button, reachable from every tab
+  map.addControl({
+    onAdd() {
+      const d = document.createElement("div");
+      d.className = "maplibregl-ctrl maplibregl-ctrl-group";
+      d.innerHTML = '<button type="button" class="linkout-btn" title="Open this view in…" aria-label="Open this view in another map">↗</button>';
+      d.querySelector("button").addEventListener("click", openLinkouts);
+      return d;
+    },
+    onRemove() {},
+  }, "top-right");
+  let attribCtl = null;
+  function setAttribution(extra) {
+    if (attribCtl) map.removeControl(attribCtl);
+    attribCtl = new maplibregl.AttributionControl({ compact: true, customAttribution: extra && extra.length ? extra : undefined });
+    map.addControl(attribCtl, "bottom-right");
+    // start collapsed (the (i) button expands it); with several trail credits the expanded
+    // bar would cover the bottom of the map. Full credits are also listed in the Trails tab.
+    const el = map.getContainer().querySelector(".maplibregl-ctrl-attrib");
+    if (el) el.classList.remove("maplibregl-compact-show");
+  }
+  setAttribution([]);
 
   const empty = { type: "FeatureCollection", features: [] };
 
@@ -110,9 +166,12 @@
       id: "userprefs-line", type: "line", source: "userprefs",
       paint: { "line-color": ["match", ["get", "kind"], "banned", "#8e0000", "#1a73e8"], "line-width": 7, "line-opacity": 0.45, "line-dasharray": [0.6, 1.2] },
     });
+    // trails & routes (browse) sit above the stress/ban layers and under the route
+    map.addSource("browse", { type: "geojson", data: empty });
     // route
     // the drawn route is coloured by LTS class like the stress layer; a dark casing
     // separates it from the thinner roads underneath, banned stretches are dashed
+    addBrowseLayers();
     map.addLayer({ id: "route-casing", type: "line", source: "route", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#1b2a4a", "line-width": 10, "line-opacity": 0.9 } });
     map.addLayer({
       id: "route-line", type: "line", source: "route",
@@ -141,10 +200,13 @@
 
     await loadConfig();
     await loadBans();
+    initBrowse();
     map.on("click", "stress-line", onRoadClick);
     map.on("mouseenter", "stress-line", () => (map.getCanvas().style.cursor = "pointer"));
     map.on("mouseleave", "stress-line", () => (map.getCanvas().style.cursor = ""));
     map.on("click", onMapClick);
+    map.on("click", onBrowseClick);
+    map.on("moveend", scheduleBrowse);
   });
 
   async function loadConfig() {
@@ -204,12 +266,17 @@
   $("generate").addEventListener("click", generateLoops);
 
   async function generateLoops() {
+    const mv = state.mustVisit;
+    let bearing = $("bearing").value === "" ? null : parseFloat($("bearing").value);
+    // with a must-visit point and no chosen direction, head towards the point
+    if (mv && bearing === null && state.config) bearing = Math.round(bearingTo(state.config.home.lat, state.config.home.lon, mv.lat, mv.lon));
     const body = {
       distance_mi: parseFloat($("distance").value),
       hill_tolerance: parseFloat($("hills").value),
       stress_cap: state.prefs.stress_cap,
       mode: state.mode,
-      bearing: $("bearing").value === "" ? null : parseFloat($("bearing").value),
+      bearing,
+      must_visit: mv ? [[mv.lat, mv.lon]] : [],
       n: 5,
       prefs: currentPrefs(),
     };
@@ -459,6 +526,324 @@
     $("prefs-summary").textContent = `Your road preferences: ${b} banned, ${p} preferred (saved in config/user_prefs.json).`;
   }
 
+  // ---------- trails & routes browse layer ----------
+  const BIKE_COLORS = { yes: "#00695c", unverified: "#b26a00", no: "#5f6368", restricted: "#b71c1c" };
+  const BIKE_LABELS = { yes: "Bikes allowed", unverified: "Bike use not stated by the source", no: "No bikes", restricted: "Restricted / permit only" };
+  const KIND_LABELS = { trail: "Trails", designated_route: "Signed bike routes (OpenStreetMap)", tour: "NJDOT touring routes" };
+  const KIND_ONE = { trail: "Trail", designated_route: "Bike route", tour: "Touring route" };
+  const BROWSE_LINES = ["browse-no", "browse-unverified", "browse-restricted", "browse-yes"];
+
+  function addBrowseLayers() {
+    const width = (lo, mid, hi) => ["interpolate", ["linear"], ["zoom"], 10, lo, 14, mid, 17, hi];
+    // white casing keeps the trail colours readable over the LTS colours; routes and
+    // tours get a tinted casing so they read as "designated" at a glance
+    map.addLayer({
+      id: "browse-casing", type: "line", source: "browse",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": ["match", ["get", "kind"], "designated_route", "#d9c2f0", "tour", "#ffd7a8", "#ffffff"],
+        // zoom must be the outermost expression; the kind switch goes inside each stop
+        "line-width": ["interpolate", ["linear"], ["zoom"], ...[[10, 2.6, 5], [14, 5.5, 9], [17, 8, 13]].flatMap(([z, trail, route]) => [z, ["case", ["==", ["get", "kind"], "trail"], trail, route]])],
+        "line-opacity": 0.92,
+      },
+    });
+    const line = (id, use, extra) => map.addLayer({
+      id, type: "line", source: "browse", filter: ["==", ["get", "bike_use"], use],
+      layout: { "line-join": "round", "line-cap": extra && extra.dash ? "butt" : "round" },
+      paint: Object.assign({ "line-color": BIKE_COLORS[use], "line-width": width(1.2, 2.8, 4.2) }, extra && extra.dash ? { "line-dasharray": extra.dash } : {}, extra && extra.paint),
+    });
+    line("browse-no", "no", { paint: { "line-width": width(0.9, 2, 3), "line-opacity": 0.85 } });
+    line("browse-unverified", "unverified", { dash: [2, 1.4] });
+    line("browse-restricted", "restricted", { dash: [0.8, 1.2] });
+    line("browse-yes", "yes");
+    map.addLayer({
+      id: "browse-selected", type: "line", source: "browse", filter: ["==", ["get", "id"], ""],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": "#1a73e8", "line-width": width(4, 7, 10), "line-opacity": 0.45 },
+    }, "browse-casing");
+  }
+
+  function setBrowseVisible(on) {
+    ["browse-casing", "browse-selected", ...BROWSE_LINES].forEach((id) => map.getLayer(id) && map.setLayoutProperty(id, "visibility", on ? "visible" : "none"));
+  }
+
+  async function initBrowse() {
+    const b = state.browse;
+    b.on = recall("browse.on", true);
+    b.off = new Set(recall("browse.off", []));
+    b.overlays = new Set(recall("browse.overlays", []));
+    $("browse-toggle").addEventListener("click", () => { b.on = !b.on; remember("browse.on", b.on); applyBrowseToggle(); });
+    $("open-in").addEventListener("click", openLinkouts);
+    $("linkout-close").addEventListener("click", closeLinkouts);
+    $("linkout-sheet").addEventListener("click", (e) => { if (e.target.id === "linkout-sheet") closeLinkouts(); });
+    $("must-visit-clear").addEventListener("click", () => setMustVisit(null));
+    try {
+      b.sources = await (await api("/browse/sources")).json();
+    } catch (e) {
+      b.sources = { built: false, sources: [], overlays: [] };
+    }
+    try { state.linkouts = (await (await api("/linkouts")).json()).linkouts || []; } catch (e) { state.linkouts = []; }
+    renderBrowseChips();
+    renderOverlayChips();
+    b.overlays.forEach((id) => setOverlay(id, true));
+    applyBrowseToggle();
+  }
+
+  function applyBrowseToggle() {
+    const b = state.browse;
+    $("browse-toggle").classList.toggle("on", b.on);
+    $("browse-toggle-state").textContent = b.on ? "on" : "off";
+    setBrowseVisible(b.on);
+    if (!b.on) { map.getSource("browse").setData(empty); b.shown = 0; closeTrailPopup(); }
+    updateBrowseAttribution();
+    renderBrowseStatus();
+    if (b.on) loadBrowse();
+  }
+
+  function enabledSources() {
+    const b = state.browse;
+    return (b.sources.sources || []).filter((s) => s.enabled && s.count > 0 && !b.off.has(s.id));
+  }
+
+  function renderBrowseChips() {
+    const b = state.browse, box = $("browse-chips");
+    box.innerHTML = "";
+    if (!b.sources.built) {
+      box.innerHTML = `<p class="hint">No trail data yet: run <code>make layers</code> (or <code>make build</code>) and reload.</p>`;
+      return;
+    }
+    ["trail", "designated_route", "tour"].forEach((kind) => {
+      const srcs = b.sources.sources.filter((s) => s.kind === kind && s.enabled);
+      if (!srcs.length) return;
+      const h = document.createElement("h3");
+      h.textContent = KIND_LABELS[kind] || kind;
+      box.appendChild(h);
+      const row = document.createElement("div");
+      row.className = "chips";
+      srcs.forEach((s) => {
+        const c = document.createElement("button");
+        c.className = "chip" + (b.off.has(s.id) ? "" : " on");
+        c.dataset.source = s.id;
+        c.disabled = s.count === 0;
+        c.title = s.count ? `${s.label}: ${s.count} features in the area` : `${s.label}: ${s.status}`;
+        c.innerHTML = `${esc(s.label)} <small>${s.count}</small>`;
+        c.addEventListener("click", () => {
+          if (b.off.has(s.id)) b.off.delete(s.id); else b.off.add(s.id);
+          remember("browse.off", [...b.off]);
+          c.classList.toggle("on", !b.off.has(s.id));
+          updateBrowseAttribution();
+          loadBrowse();
+        });
+        row.appendChild(c);
+      });
+      box.appendChild(row);
+    });
+  }
+
+  function renderOverlayChips() {
+    const b = state.browse, box = $("overlay-chips");
+    box.innerHTML = "";
+    (b.sources.overlays || []).forEach((o) => {
+      const c = document.createElement("button");
+      c.className = "chip" + (b.overlays.has(o.id) ? " on" : "");
+      c.dataset.overlay = o.id;
+      c.textContent = o.label;
+      if (o.note) c.title = o.note;
+      c.addEventListener("click", () => {
+        const on = !b.overlays.has(o.id);
+        if (on) b.overlays.add(o.id); else b.overlays.delete(o.id);
+        remember("browse.overlays", [...b.overlays]);
+        c.classList.toggle("on", on);
+        setOverlay(o.id, on);
+      });
+      box.appendChild(c);
+    });
+  }
+
+  function setOverlay(id, on) {
+    const o = (state.browse.sources.overlays || []).find((x) => x.id === id);
+    if (!o) return;
+    const sid = "ov-" + id, lid = "ov-" + id + "-layer";
+    if (on && !map.getSource(sid)) {
+      // overlays draw above the stress map but under the trail lines and the route;
+      // opaque basemaps (position: below_stress) go under the stress lines instead
+      const before = o.position === "below_stress" ? "stress-line" : "browse-casing";
+      if (o.type === "vector") {
+        map.addSource(sid, { type: "vector", url: o.url, attribution: o.attribution });
+        map.addLayer({ id: lid, type: "line", source: sid, "source-layer": o.source_layer || "trail", paint: { "line-color": o.color || "#6d4c41", "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.6, 15, 2], "line-dasharray": [2, 1] } }, before);
+      } else {
+        map.addSource(sid, { type: "raster", tiles: o.tiles, tileSize: o.tile_size || 256, maxzoom: o.maxzoom || 18, attribution: o.attribution });
+        map.addLayer({ id: lid, type: "raster", source: sid, paint: { "raster-opacity": o.opacity || 0.85 } }, before);
+      }
+    }
+    if (map.getLayer(lid)) map.setLayoutProperty(lid, "visibility", on ? "visible" : "none");
+  }
+
+  function updateBrowseAttribution() {
+    const b = state.browse;
+    const credits = b.on && b.sources ? enabledSources().map((s) => s.attribution).filter(Boolean) : [];
+    setAttribution([...new Set(credits)]);
+    const notes = b.on && b.sources ? enabledSources().filter((s) => s.disclaimer).map((s) => `<p>${esc(s.label)}: ${esc(s.disclaimer)}</p>`) : [];
+    $("browse-attrib").innerHTML = (credits.length ? `<p>Data: ${credits.map(esc).join(" · ")}</p>` : "") + notes.join("");
+  }
+
+  function renderBrowseStatus() {
+    const b = state.browse;
+    let msg = "Trails & routes are hidden.";
+    if (b.on && b.sources && !b.sources.built) msg = "No trail data built yet (make layers).";
+    else if (b.on) msg = `${b.shown} trail/route lines in view${b.truncated ? " (zoom in for all)" : ""}. Tap a line for details.`;
+    $("browse-status").textContent = msg;
+  }
+
+  function scheduleBrowse() {
+    const b = state.browse;
+    if (!b.on) return;
+    clearTimeout(b.timer);
+    b.timer = setTimeout(loadBrowse, 300);
+  }
+
+  async function loadBrowse() {
+    const b = state.browse;
+    if (!b.on || !b.sources || !b.sources.built) return;
+    const srcs = enabledSources().map((s) => s.id);
+    if (b.abort) b.abort.abort();
+    if (!srcs.length) { map.getSource("browse").setData(empty); b.shown = 0; renderBrowseStatus(); return; }
+    const bb = map.getBounds();
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const bbox = [clamp(bb.getWest(), -180, 180), clamp(bb.getSouth(), -90, 90), clamp(bb.getEast(), -180, 180), clamp(bb.getNorth(), -90, 90)].map((v) => v.toFixed(5)).join(",");
+    const q = new URLSearchParams({ bbox, zoom: map.getZoom().toFixed(1), sources: srcs.join(","), limit: "1500" });
+    b.abort = new AbortController();
+    try {
+      const r = await fetch("/browse?" + q, { signal: b.abort.signal });
+      if (!r.ok) throw new Error(r.statusText);
+      const fc = await r.json();
+      if (!b.on) return;
+      map.getSource("browse").setData(fc);
+      b.shown = fc.features.length;
+      b.truncated = !!fc.truncated;
+      b.loads += 1;
+      renderBrowseStatus();
+    } catch (e) {
+      if (e.name !== "AbortError") toast("Could not load trails: " + e.message);
+    }
+  }
+
+  let trailPopup = null;
+  function closeTrailPopup() {
+    if (trailPopup) trailPopup.remove();
+    trailPopup = null;
+    if (map.getLayer("browse-selected")) map.setFilter("browse-selected", ["==", ["get", "id"], ""]);
+  }
+
+  // Tap precedence: in the Manual tab a tap keeps its road ban/prefer/via-point meaning (the
+  // trail layer is only drawn there); in every other tab a tap near a trail line opens its card.
+  function onBrowseClick(e) {
+    if (manualActive() || !state.browse.on) return;
+    const p = e.point, pad = 8;
+    const hits = map.queryRenderedFeatures([[p.x - pad, p.y - pad], [p.x + pad, p.y + pad]], { layers: BROWSE_LINES });
+    if (!hits.length) return;
+    // prefer designated routes / tours over trails when lines overlap
+    const rank = { tour: 0, designated_route: 1, trail: 2 };
+    hits.sort((a, b) => (rank[a.properties.kind] ?? 3) - (rank[b.properties.kind] ?? 3));
+    showTrailCard(hits[0].properties, e.lngLat);
+  }
+
+  function showTrailCard(p, lngLat) {
+    closeTrailPopup();
+    map.setFilter("browse-selected", ["==", ["get", "id"], p.id]);
+    const src = (state.browse.sources.sources || []).find((s) => s.id === p.source) || {};
+    const mi = (m) => (m / 1609.344).toFixed(m < 1609 ? 2 : 1);
+    const length = p.full_length_m ? `${mi(p.length_m)} mi in this area (of ${mi(p.full_length_m)} mi)` : `${mi(p.length_m)} mi`;
+    const meta = [KIND_ONE[p.kind] || p.kind, p.park, p.ref, p.surface ? "surface: " + p.surface : null, length].filter(Boolean).map(esc).join(" · ");
+    const mtb = p.mtb === "yes" && p.bike_use === "yes" ? " (incl. mountain bikes)" : "";
+    const url = safeUrl(p.url);
+    const h = state.config && state.config.home;
+    const far = h ? milesBetween(h.lat, h.lon, lngLat.lat, lngLat.lng) : 0;
+    const outside = h && far > (state.config.radius_miles || 10) * 0.95;
+    const restricted = p.bike_use === "no" || p.bike_use === "restricted";
+    const html = `<div class="trail-card"><b>${esc(p.name)}</b>
+      <div class="meta">${meta}</div>
+      <div class="status"><i class="sw ${esc(p.bike_use)}"></i>${esc(BIKE_LABELS[p.bike_use] || p.bike_use)}${esc(mtb)}</div>
+      ${p.note ? `<div class="meta">${esc(p.note)}</div>` : ""}
+      ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">More info ↗</a>` : ""}
+      <div class="src">${esc(src.label || p.source)}${p.attribution ? " · " + esc(p.attribution) : ""}${p.fetched_at ? " · fetched " + esc(String(p.fetched_at).slice(0, 10)) : ""}</div>
+      <button class="plan-loop" ${outside ? "disabled" : ""}>${outside ? `Outside the ${state.config.radius_miles}-mile routing area` : "Plan a loop through here"}</button>
+      ${restricted && !outside ? `<div class="meta">The loop uses roads to get here; check access before riding the trail itself.</div>` : ""}
+    </div>`;
+    trailPopup = new maplibregl.Popup({ closeButton: true, maxWidth: "270px" }).setLngLat(lngLat).setHTML(html).addTo(map);
+    // on phones the bottom sheet can hide the card's button: pan the map up until it clears
+    const panelTop = $("panel").getBoundingClientRect().top;
+    const overlap = trailPopup.getElement().getBoundingClientRect().bottom - panelTop + 12;
+    if (window.innerWidth < 900 && overlap > 0) map.panBy([0, overlap], { duration: 250 });
+    trailPopup.on("close", () => { if (map.getLayer("browse-selected")) map.setFilter("browse-selected", ["==", ["get", "id"], ""]); });
+    const btn = trailPopup.getElement().querySelector("button.plan-loop");
+    if (btn && !outside) btn.addEventListener("click", () => {
+      closeTrailPopup();
+      planLoopThrough(lngLat.lat, lngLat.lng, p.name);
+    });
+  }
+
+  // feed a tapped trail point into the loop generator as a must-visit point
+  function planLoopThrough(lat, lon, name) {
+    setMustVisit({ lat, lon, name });
+    showTab("loops");
+    const h = state.config.home;
+    const d = milesBetween(h.lat, h.lon, lat, lon);
+    // a loop through a point d miles away is at least ~2.8 d on real roads (2 d straight-line
+    // out and back, times the ~1.3 road detour, plus the turn at the far end)
+    const need = Math.min(30, Math.ceil(d * 2.8));
+    const slider = $("distance");
+    if (parseFloat(slider.value) < need) {
+      slider.value = need;
+      slider.dispatchEvent(new Event("input"));
+      toast(`Distance raised to ${need} mi to reach ${name}`, 3500);
+    }
+    generateLoops();
+  }
+
+  let mustVisitMarker = null;
+  function setMustVisit(mv) {
+    state.mustVisit = mv;
+    if (mustVisitMarker) { mustVisitMarker.remove(); mustVisitMarker = null; }
+    if (mv) {
+      const el = document.createElement("div");
+      el.className = "must-marker";
+      el.title = "Loops go through here: " + mv.name;
+      mustVisitMarker = new maplibregl.Marker({ element: el }).setLngLat([mv.lon, mv.lat]).addTo(map);
+    }
+    $("must-visit").style.display = mv ? "flex" : "none";
+    $("must-visit-label").textContent = mv ? `Through: ${mv.name}` : "";
+  }
+
+  // ---------- "Open this view in…" ----------
+  function linkoutUrl(tpl) {
+    const c = map.getCenter(), z = map.getZoom();
+    // MapLibre zoom is in 512-px tiles; most other maps count 256-px tiles (one level more)
+    const vals = { lat: c.lat.toFixed(5), lon: c.lng.toFixed(5), z: (z + 1).toFixed(1), zi: String(Math.round(z + 1)), zgl: z.toFixed(1) };
+    return tpl.replace(/\{(lat|lon|zi|zgl|z)\}/g, (_, k) => vals[k]);
+  }
+  function openLinkouts() {
+    const c = map.getCenter();
+    $("linkout-where").textContent = `Current view: ${c.lat.toFixed(4)}, ${c.lng.toFixed(4)} at zoom ${(map.getZoom() + 1).toFixed(1)}`;
+    const list = $("linkout-list");
+    list.innerHTML = "";
+    if (!state.linkouts.length) list.innerHTML = '<p class="hint">No links configured (config/linkouts.yaml).</p>';
+    state.linkouts.forEach((l) => {
+      const url = safeUrl(linkoutUrl(l.url));
+      if (!url) return;
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.dataset.linkout = l.id;
+      const positioned = /\{(lat|lon)\}/.test(l.url);
+      a.innerHTML = `<span>${esc(l.label)}</span><small>${positioned ? (l.verified ? "this view ↗" : "this view (unverified) ↗") : "opens its own view ↗"}</small>`;
+      list.appendChild(a);
+    });
+    $("linkout-sheet").classList.add("on");
+  }
+  function closeLinkouts() { $("linkout-sheet").classList.remove("on"); }
+
   // expose for the Playwright script / debugging
-  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab };
+  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab, loadBrowse, showTrailCard, planLoopThrough, openLinkouts, linkoutUrl };
 })();

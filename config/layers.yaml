@@ -147,6 +147,7 @@ sources:
     licence: "Public NJDOT tour guide KML; credit NJDOT."
 
 # Display-only overlays (not stored, not fetched by the build); all OFF by default.
+# Drawn above the stress map and under the trail lines, unless position: below_stress.
 overlays:
   - id: waymarked_cycling
     label: Waymarked Trails cycling routes
@@ -175,7 +176,9 @@ overlays:
       - "https://c.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png"
     tile_size: 256
     maxzoom: 20
-    opacity: 0.75
+    opacity: 0.9
+    # an opaque basemap, not a transparent overlay: drawn under the stress lines
+    position: below_stress
     attribution: "CyclOSM © OpenStreetMap contributors"
   - id: osmus_trails
     label: OSM US trails (vector)

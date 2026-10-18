@@ -84,7 +84,39 @@
   .popup-actions button { flex: 1; min-height: 36px; padding: 0 8px; font-size: 13px; }
   .via-marker { width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); cursor: grab; }
   .home-marker { width: 22px; height: 22px; border-radius: 50%; background: #111; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+  .must-marker { width: 20px; height: 20px; border-radius: 50%; background: #00695c; border: 3px solid #fff; box-shadow: 0 0 0 2px #00695c, 0 1px 6px rgba(0,0,0,.5); }
   .hover-marker { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 3px solid var(--accent); }
+
+  /* trails & routes browse tab */
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+  .chip { min-height: 36px; padding: 0 10px; border-radius: 18px; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
+  .chip.on { background: #e8f0fe; color: var(--accent); border-color: #c6dafc; font-weight: 600; }
+  .chip small { color: var(--muted); font-weight: 400; }
+  .chip.on small { color: var(--accent); }
+  .switch { width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
+  .switch.on { border-color: #c6dafc; background: #e8f0fe; color: var(--accent); }
+  .bike-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; margin: 6px 0; }
+  .bike-legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .sw { width: 22px; height: 0; border-top: 4px solid; display: inline-block; box-shadow: 0 0 0 1.5px #fff; }
+  .sw.yes { border-color: #00695c; } .sw.unverified { border-top-style: dashed; border-color: #b26a00; }
+  .sw.no { border-color: #5f6368; } .sw.restricted { border-top-style: dotted; border-color: #b71c1c; }
+  .attrib { font-size: 11px; color: var(--muted); margin-top: 10px; }
+  .must-visit { display: none; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 0 0; padding: 6px 6px 6px 10px; border: 1px solid #c6dafc; background: #e8f0fe; border-radius: 10px; font-size: 13px; }
+  .must-visit button { min-height: 32px; padding: 0 10px; font-size: 13px; flex: none; }
+  .trail-card { max-width: 250px; }
+  .trail-card .meta { color: var(--muted); font-size: 12px; margin: 2px 0 4px; }
+  .trail-card .status { font-weight: 600; margin: 4px 0; display: flex; align-items: center; gap: 6px; }
+  .trail-card .src { color: var(--muted); font-size: 11px; margin-top: 6px; }
+  .trail-card button.plan-loop { width: 100%; margin-top: 8px; min-height: 38px; background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; font-size: 13px; }
+  .trail-card button.plan-loop:disabled { background: #fff; color: var(--muted); border-color: var(--line); }
+  .maplibregl-ctrl-group button.linkout-btn { min-height: 0; width: 29px; height: 29px; padding: 0; border: 0; border-radius: 4px; font-size: 16px; font-weight: 700; line-height: 29px; }
+  #linkout-sheet { position: absolute; inset: 0; background: rgba(0,0,0,.35); z-index: 7; display: none; align-items: flex-end; justify-content: center; }
+  #linkout-sheet.on { display: flex; }
+  #linkout-sheet .card { background: var(--bg); width: 100%; max-width: 440px; max-height: 80vh; overflow-y: auto; border-radius: 16px 16px 0 0; padding: 12px 16px 18px; box-shadow: 0 -4px 24px rgba(0,0,0,.2); }
+  #linkout-sheet h3 { margin-top: 4px; }
+  #linkout-list a { display: flex; justify-content: space-between; align-items: center; min-height: 44px; padding: 0 12px; margin: 6px 0; border: 1px solid var(--line); border-radius: 10px; color: var(--fg); text-decoration: none; font-weight: 600; }
+  #linkout-list a small { color: var(--muted); font-weight: 400; font-size: 12px; }
+  #linkout-close { width: 100%; margin-top: 8px; }
 
   @media (max-width: 899px) {
     #legend { top: 50px; left: 10px; right: auto; padding: 4px 8px; font-size: 11px; }
@@ -97,6 +129,8 @@
     #tabs { padding-top: 12px; }
     #map { left: var(--panel-w); }
     #title { left: calc(var(--panel-w) + 10px); }
+    #linkout-sheet { align-items: center; }
+    #linkout-sheet .card { border-radius: 16px; }
   }
 </style>
 </head>
@@ -111,6 +145,15 @@
   <span><i class="ban"></i>banned</span>
 </div>
 <div id="toast"></div>
+<div id="linkout-sheet" role="dialog" aria-modal="true" aria-labelledby="linkout-title">
+  <div class="card">
+    <h3 id="linkout-title">Open this view in…</h3>
+    <p class="hint" id="linkout-where"></p>
+    <div id="linkout-list"></div>
+    <p class="hint">Opens in a new tab. Nothing is sent to or fetched from these sites by QuietLoops.</p>
+    <button id="linkout-close">Close</button>
+  </div>
+</div>
 <div id="busy">Working…</div>
 
 <div id="panel">
@@ -119,6 +162,7 @@
     <button id="tab-loops" class="on" data-tab="loops">Loops</button>
     <button id="tab-manual" data-tab="manual">Manual</button>
     <button id="tab-route" data-tab="route">Route</button>
+    <button id="tab-trails" data-tab="trails">Trails</button>
   </div>
   <div id="content">
     <section id="loops" class="tab on">
@@ -142,6 +186,7 @@
         <option value="180">South</option><option value="225">South-west</option>
         <option value="270">West</option><option value="315">North-west</option>
       </select>
+      <div id="must-visit" class="must-visit"><span id="must-visit-label"></span><button id="must-visit-clear" title="Stop planning through this point">Clear</button></div>
       <div style="height:10px"></div>
       <button id="generate" class="primary">Generate loops</button>
       <div id="candidates"></div>
@@ -178,6 +223,23 @@
         </div>
         <details open><summary id="turns-summary">Turns</summary><ol id="turns"></ol></details>
       </div>
+    </section>
+
+    <section id="trails" class="tab">
+      <button id="browse-toggle" class="switch"><span>Trails &amp; routes</span><span id="browse-toggle-state">off</span></button>
+      <p class="hint" id="browse-status">Scroll the map to browse open trail and bike-route data. Tap a line for details.</p>
+      <div class="bike-legend">
+        <span><i class="sw yes"></i>bikes allowed</span>
+        <span><i class="sw unverified"></i>not stated</span>
+        <span><i class="sw no"></i>no bikes</span>
+        <span><i class="sw restricted"></i>restricted / permit</span>
+      </div>
+      <div id="browse-chips"></div>
+      <h3>Overlays</h3>
+      <p class="hint">Map tiles from other open projects, off by default (CyclOSM replaces the base map).</p>
+      <div id="overlay-chips" class="chips"></div>
+      <button id="open-in" class="small" style="width:100%;margin-top:8px">Open this view in…</button>
+      <div id="browse-attrib" class="attrib"></div>
     </section>
   </div>
 </div>
