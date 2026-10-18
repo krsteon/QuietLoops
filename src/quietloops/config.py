@@ -34,6 +34,7 @@ class Settings:
     home_name: str
     radius_miles: float
     max_radius_miles: float
+    layers_radius_miles: float
     pbf_url: str
     pbf_file: str
     raw_dir: Path
@@ -60,6 +61,14 @@ class Settings:
     @property
     def stress_geojson_path(self) -> Path:
         return self.derived_dir / "stress.geojson"
+
+    @property
+    def layers_geojson_path(self) -> Path:
+        return self.derived_dir / "layers.geojson"
+
+    @property
+    def layers_raw_dir(self) -> Path:
+        return self.raw_dir / "layers"
 
     @property
     def config_dir(self) -> Path:
@@ -92,6 +101,9 @@ def load_settings(root: Path | None = None) -> Settings:
         home_name=raw["home"].get("name", "Home"),
         radius_miles=float(raw["area"]["radius_miles"]),
         max_radius_miles=float(raw["area"].get("max_radius_miles", 25)),
+        layers_radius_miles=float(
+            raw.get("layers", {}).get("radius_miles", raw["area"]["radius_miles"])
+        ),
         pbf_url=raw["data"]["pbf_url"],
         pbf_file=raw["data"]["pbf_file"],
         raw_dir=root / raw["data"]["raw_dir"],
@@ -110,6 +122,15 @@ def load_lts_rules(root: Path | None = None) -> dict:
     root = Path(root) if root else project_root()
     with open(root / "config" / "lts_rules.yaml", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def load_yaml_config(name: str, root: Path | None = None) -> dict:
+    """A YAML file from config/ (layers.yaml, layer_overrides.yaml, linkouts.yaml); {} if absent."""
+    path = (Path(root) if root else project_root()) / "config" / name
+    if not path.exists():
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
 
 
 def load_bans(root: Path | None = None) -> dict:

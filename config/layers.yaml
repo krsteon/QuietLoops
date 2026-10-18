@@ -1,0 +1,187 @@
+# Browse layers: open, keyless trail and route sources shown as "Trails & routes" in the UI.
+# Everything source-specific lives here (URLs, field mappings, attribution); the code in
+# src/quietloops/layers.py only knows the fetch types. Downloads are cached under
+# data/raw/layers/ and never re-fetched unless `quietloops layers --refresh` is run.
+# The area is home +- [layers].radius_miles from config/settings.toml.
+
+user_agent: "QuietLoops/0.1 (personal cycling route planner, local use; python-httpx)"
+timeout_s: 90
+
+# raw values treated as missing in every source (after stripping whitespace)
+null_values: ["", "Unknown", "unknown", "None", "N/A"]
+
+# cross-source dedupe, done in EPSG:32618 metres: a lower-priority feature whose length lies
+# >= min_inside_fraction inside a buffer_m buffer of higher-priority features of the same
+# kind is dropped (priority: lower number wins)
+dedupe:
+  buffer_m: 15
+  min_inside_fraction: 0.8
+
+# bike_use vocabulary: yes | unverified | no | restricted
+#   yes         the source says bicycles (road or mountain) are allowed
+#   unverified  the source does not say (NJDEP 'U', USGS null); NOT the same as "no"
+#   no          the source says no bicycles
+#   restricted  permit-only / employee-only / private land (from the source or overrides)
+overrides_file: layer_overrides.yaml
+
+sources:
+  - id: mcpc
+    label: Morris County Park Commission
+    kind: trail
+    fetch: arcgis
+    # native NJ State Plane; the fetcher always passes inSR=4326&outSR=4326
+    url: https://services7.arcgis.com/ngZb61RR93O6yBO4/arcgis/rest/services/OfficialTrailsPublic/FeatureServer/0
+    # TrailYN = N rows are park roads, driveways and parking lots, not trails
+    where: "TrailYN <> 'N' OR TrailYN IS NULL"
+    page_size: 2000
+    priority: 10
+    enabled: true
+    attribution: "Trails © Morris County Park Commission"
+    licence: "Public ArcGIS layer (OfficialTrailsPublic); credit MCPC; personal display only."
+    fields:
+      source_id: GlobalID
+      name: [FeatureName, HikeName]
+      park: ParkName
+      surface: Surface
+      bike: {field: UseBike, map: {"Y": "yes", "N": "no", "U": "unverified"}}
+      mtb: {field: UseMtnBike, map: {"Y": "yes", "N": "no", "U": "unverified"}}
+      # Access = restricted / employee / private -> bike_use restricted
+      restricted: {field: Access, values: [restricted, employee, private]}
+
+  - id: njsp
+    label: NJ State Park Service
+    kind: trail
+    fetch: arcgis
+    url: https://services1.arcgis.com/QWdNfRs7lkPq4g4Q/arcgis/rest/services/NJ_State_Park_Service_Trails_h/FeatureServer/63
+    page_size: 2000
+    priority: 20
+    enabled: true
+    attribution: "Trails: NJ State Park Service"
+    licence: "Public NJDEP ArcGIS layer; credit NJ State Park Service / NJDEP."
+    fields:
+      source_id: globalid
+      name: [trail_name]
+      park: park_name
+      surface: trail_surf_prim
+      url: park_website
+      # Yes = biking trail; "No" in this layer means the trail is not marked for bikes
+      bike: {field: biking_trl, map: {"Yes": "yes", "No": "no"}}
+
+  - id: njdep
+    label: NJDEP Statewide Trails
+    kind: trail
+    fetch: arcgis
+    url: https://services1.arcgis.com/QWdNfRs7lkPq4g4Q/arcgis/rest/services/Statewide_Trails_in_New_Jersey/FeatureServer/10
+    # older copy if the hosted layer moves: https://mapsdep.nj.gov/arcgis/rest/services/Features/Land_lu/MapServer/121
+    page_size: 2000
+    priority: 30
+    enabled: true
+    attribution: "Trails: NJDEP Statewide Trails (not verified by NJDEP)"
+    disclaimer: >-
+      This map was developed using New Jersey Department of Environmental Protection
+      Geographic Information System digital data, but this secondary product has not been
+      verified by NJDEP and is not state-authorized or endorsed. Trail data was compiled
+      'as is' from many agencies and has not been field checked; the managing agency is the
+      authority on trail locations and conditions.
+    licence: "NJDEP Data Distribution Agreement: credit NJDEP GIS with the disclaimer above."
+    fields:
+      source_id: GLOBALID
+      name: [TRAIL_NAME_SEGMENT, TRAIL_NAME_LONG]
+      park: PARK_NAME
+      surface: SURFACE
+      url: TRAIL_WEBSITE
+      # 'U' = the compiling agency did not say; keep it (filtering to Y drops real paths)
+      bike: {field: BIKING, map: {"Y": "yes", "N": "no", "U": "unverified"}}
+      mtb: {field: MOUNTAIN_BIKING, map: {"Y": "yes", "N": "no", "U": "unverified"}}
+
+  - id: usgs
+    label: USGS National Digital Trails
+    kind: trail
+    fetch: arcgis
+    url: https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer/37
+    page_size: 2000
+    priority: 40
+    enabled: true
+    attribution: "Trails: USGS National Digital Trails"
+    licence: "USGS, public domain. Largely repeats NJ data; adds NY State Parks north of the line."
+    fields:
+      source_id: permanentidentifier
+      name: [name, namealternate]
+      surface: trailsurface
+      # values are inconsistent: Y / Yes / N / No / null (null -> unverified)
+      bike: {field: bicycle, map: {"Y": "yes", "Yes": "yes", "N": "no", "No": "no"}}
+
+  - id: osm_routes
+    label: OpenStreetMap bike routes
+    kind: designated_route
+    fetch: osm_relations
+    # every type=route relation with route in this list, whatever its network tag
+    routes: [bicycle, mtb]
+    default_bike_use: "yes"   # a signed / mapped bike route
+    priority: 10
+    enabled: true
+    attribution: "Bike routes © OpenStreetMap contributors"
+    licence: "ODbL; read from the cached Geofabrik extract (no extra download)."
+
+  - id: njdot_tours
+    label: NJDOT Bicycle Touring Guides
+    kind: tour
+    fetch: njdot_kml
+    # www.nj.gov works; dot.nj.gov answers 403
+    url: https://www.nj.gov/transportation/commuter/bike/application3/kml/{tour}.kml
+    page_url: https://www.nj.gov/transportation/commuter/bike/application3/html/{tour}.html
+    # tour guide files from https://www.nj.gov/transportation/commuter/bike/tours.shtm
+    # (north Jersey ones; tours that do not reach the browse area are dropped after parsing)
+    tours:
+      - GreenwoodLakeLoop
+      - CampgawCaper
+      - GreatSwampRide
+      - WashingtonRockRollTour
+      - OldMineRoadRide
+      - AllamuchyAllegoryRide
+    default_bike_use: "yes"   # on-road touring routes
+    priority: 10
+    enabled: true
+    attribution: "Tours: NJDOT Bicycle Touring Guides"
+    note: "NJDOT touring guide, mapped c. 2009-2014; roads and conditions may have changed."
+    licence: "Public NJDOT tour guide KML; credit NJDOT."
+
+# Display-only overlays (not stored, not fetched by the build); all OFF by default.
+overlays:
+  - id: waymarked_cycling
+    label: Waymarked Trails cycling routes
+    type: raster
+    tiles: ["https://tile.waymarkedtrails.org/cycling/{z}/{x}/{y}.png"]
+    tile_size: 256
+    maxzoom: 18
+    opacity: 0.9
+    attribution: "© waymarkedtrails.org, OpenStreetMap contributors"
+    note: "Moderate use only (personal viewing)."
+  - id: waymarked_mtb
+    label: Waymarked Trails MTB routes
+    type: raster
+    tiles: ["https://tile.waymarkedtrails.org/mtb/{z}/{x}/{y}.png"]
+    tile_size: 256
+    maxzoom: 18
+    opacity: 0.9
+    attribution: "© waymarkedtrails.org, OpenStreetMap contributors"
+    note: "Moderate use only (personal viewing)."
+  - id: cyclosm
+    label: CyclOSM bike map
+    type: raster
+    tiles:
+      - "https://a.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png"
+      - "https://b.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png"
+      - "https://c.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png"
+    tile_size: 256
+    maxzoom: 20
+    opacity: 0.75
+    attribution: "CyclOSM © OpenStreetMap contributors"
+  - id: osmus_trails
+    label: OSM US trails (vector)
+    type: vector
+    url: https://tiles.openstreetmap.us/vector/trails.json
+    source_layer: trail
+    color: "#6d4c41"
+    attribution: "Tiles by OSM US © OpenStreetMap"
+    note: "Non-commercial use; localhost allowed."

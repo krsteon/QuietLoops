@@ -8,6 +8,11 @@ name = "Home (Butler, NJ)"
 radius_miles = 10.0      # graph build radius around home
 max_radius_miles = 25.0  # the pipeline must work up to this
 
+[layers]
+# trail/route browse layers cover a wider area than the routing graph, so the rider can
+# scroll around and discover places a little beyond the loop radius (DECISIONS.md 24)
+radius_miles = 15.0
+
 [data]
 pbf_url = "https://download.geofabrik.de/north-america/us/new-jersey-latest.osm.pbf"
 pbf_file = "new-jersey-latest.osm.pbf"

@@ -1,4 +1,4 @@
-"""Command line: build, stats, loops, route, gpx, serve."""
+"""Command line: build, layers, stats, loops, route, gpx, serve."""
 
 from __future__ import annotations
 
@@ -49,6 +49,29 @@ def cmd_build(args: argparse.Namespace) -> None:
     )
     print(f"ban matches: {G.graph['ban_counts']}; elevation: {G.graph['elevation_source']}")
     cmd_stats(args)
+    # browse layers are optional: a failure here is logged and never fails the build
+    try:
+        _build_layers(settings, refresh=False)
+    except Exception as e:  # noqa: BLE001
+        log.warning("trail/route layers not built: %s", e)
+
+
+def _build_layers(settings, refresh: bool) -> None:
+    from .layers import build_layers
+
+    t0 = time.time()
+    res = build_layers(settings, refresh=refresh)
+    print(f"trail/route layers -> {res['path']} ({time.time() - t0:.0f}s)")
+    for sid, m in res["sources"].items():
+        status = "" if m["status"] == "ok" else f"  [{m['status']}]"
+        print(
+            f"  {sid:12s} {m['kind'] or '':16s} in area {m['raw']:5d}  kept {m['kept']:5d}  "
+            f"dropped as duplicates {m['dropped']:5d}{status}"
+        )
+
+
+def cmd_layers(args: argparse.Namespace) -> None:
+    _build_layers(load_settings(), refresh=args.refresh)
 
 
 def cmd_stats(_args: argparse.Namespace) -> None:
@@ -165,12 +188,17 @@ def cmd_serve(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("pyrosm").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     ap = argparse.ArgumentParser(prog="quietloops")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     b = sub.add_parser("build", help="rebuild graph + stress.geojson from cached data")
     b.add_argument("--radius", type=float, default=None, help="miles (default from settings)")
     b.set_defaults(func=cmd_build)
+
+    ly = sub.add_parser("layers", help="rebuild trail/route browse layers only")
+    ly.add_argument("--refresh", action="store_true", help="re-download every layer source")
+    ly.set_defaults(func=cmd_layers)
 
     s = sub.add_parser("stats", help="edge counts by LTS class")
     s.set_defaults(func=cmd_stats)

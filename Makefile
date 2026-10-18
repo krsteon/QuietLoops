@@ -5,13 +5,16 @@ else
 PY ?= .venv/bin/python
 endif
 
-.PHONY: build check demo screenshot serve stats test lint install
+.PHONY: build layers check demo screenshot serve stats test lint install
 
 install:
 	$(PY) -m pip install -e ".[dev]"
 
 build:
 	$(PY) -m quietloops.cli build
+
+layers:
+	$(PY) -m quietloops.cli layers $(if $(REFRESH),--refresh,)
 
 stats:
 	$(PY) -m quietloops.cli stats

@@ -1,0 +1,11 @@
+# bike_use overrides for browse-layer features, applied after field mapping.
+# Each rule matches on normalized feature properties (source, name, park, source_id); every
+# key given must match (case-insensitive, exact). Later rules win.
+
+overrides:
+  # NJDEP lists 33 Highlands Trail / unnamed segments in the "Pequannock Watershed" (City of
+  # Newark water-supply land) with BIKING=U. The watershed is permit-only land and bikes are
+  # not allowed on its trails, so do not show them as "unverified" (which reads as maybe-ok).
+  - match: {park: "Pequannock Watershed"}
+    bike_use: restricted
+    note: "Pequannock Watershed (City of Newark): permit-only land; no bicycles on its trails."

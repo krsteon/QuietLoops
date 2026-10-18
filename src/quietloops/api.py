@@ -1,4 +1,5 @@
-"""FastAPI app: static web UI + JSON endpoints for stress map, routing, loops, GPX, prefs."""
+"""FastAPI app: static web UI + JSON endpoints for stress map, routing, loops, GPX, prefs,
+and the trail/route browse layers (/browse, /browse/sources, /linkouts)."""
 
 from __future__ import annotations
 
@@ -7,13 +8,19 @@ import threading
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, conlist, field_validator
 
-from .config import load_bans, load_settings, load_user_prefs, save_user_prefs
+from .config import (
+    load_bans,
+    load_settings,
+    load_user_prefs,
+    load_yaml_config,
+    save_user_prefs,
+)
 from .graph import Prefs, RoutingGraph
 
 log = logging.getLogger(__name__)
@@ -250,6 +257,122 @@ def edge_info(eid: str) -> dict:
         "max_grade_pct": round(d.get("max_grade", 0) * 100, 1),
         "ban_ids": d.get("ban_ids"),
     }
+
+
+# ---------- trail / route browse layers (never touch the routing graph) ----------
+BROWSE_LIMIT_MAX = 5000
+_layers_lock = threading.Lock()
+_layers_cache: dict[str, Any] = {"key": None, "index": None}
+
+
+def _layer_index():
+    """LayerIndex over data/derived/layers.geojson, reloaded when the file changes."""
+    from .layers import LayerIndex
+
+    path = load_settings().layers_geojson_path
+    if not path.exists():
+        return None
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _layers_lock:
+        if _layers_cache["key"] != key:
+            _layers_cache["index"] = LayerIndex.from_path(path)
+            _layers_cache["key"] = key
+        return _layers_cache["index"]
+
+
+def _parse_bbox(bbox: str) -> tuple[float, float, float, float]:
+    try:
+        vals = [float(x) for x in bbox.split(",")]
+    except ValueError:
+        raise HTTPException(422, "bbox must be four numbers: minLon,minLat,maxLon,maxLat") from None
+    if len(vals) != 4 or any(v != v for v in vals):  # v != v catches NaN
+        raise HTTPException(422, "bbox must be four numbers: minLon,minLat,maxLon,maxLat")
+    x0, y0, x1, y1 = vals
+    for lon in (x0, x1):
+        if not -180 <= lon <= 180:
+            raise HTTPException(422, f"bbox longitude {lon} out of range [-180, 180]")
+    for lat in (y0, y1):
+        if not -90 <= lat <= 90:
+            raise HTTPException(422, f"bbox latitude {lat} out of range [-90, 90]")
+    if x0 >= x1 or y0 >= y1:
+        raise HTTPException(422, "bbox must have minLon < maxLon and minLat < maxLat")
+    return x0, y0, x1, y1
+
+
+def _csv(value: str | None) -> set[str] | None:
+    if not value:
+        return None
+    return {v.strip() for v in value.split(",") if v.strip()} or None
+
+
+@app.get("/browse")
+def browse(
+    bbox: str,
+    kinds: str | None = None,
+    sources: str | None = None,
+    limit: int = Query(1500, ge=1),
+    zoom: float | None = Query(None, ge=0, le=24),
+) -> dict:
+    """Trail/route features intersecting bbox (GeoJSON), optionally simplified for a zoom."""
+    box_ = _parse_bbox(bbox)
+    idx = _layer_index()
+    if idx is None:
+        return {
+            "type": "FeatureCollection",
+            "features": [],
+            "total": 0,
+            "truncated": False,
+            "hint": "no trail/route layers yet: run `make layers` (or `make build`)",
+        }
+    return idx.query(box_, _csv(kinds), _csv(sources), min(limit, BROWSE_LIMIT_MAX), zoom)
+
+
+@app.get("/browse/sources")
+def browse_sources() -> dict:
+    """Source + overlay metadata for the UI legend: labels, counts, attribution, enabled."""
+    from .layers import BIKE_USES, KINDS, load_layers_config
+
+    s = load_settings()
+    cfg = load_layers_config(s.root)
+    idx = _layer_index()
+    built = (idx.meta.get("sources") if idx else None) or {}
+    counts = idx.counts() if idx else {}
+    sources = []
+    for src in cfg["sources"]:
+        b = built.get(src["id"], {})
+        sources.append(
+            {
+                "id": src["id"],
+                "label": src.get("label", src["id"]),
+                "kind": src.get("kind"),
+                "attribution": src.get("attribution"),
+                "disclaimer": src.get("disclaimer"),
+                "licence": src.get("licence"),
+                "note": src.get("note"),
+                "enabled": bool(src.get("enabled", True)),
+                "count": counts.get(src["id"], 0),
+                "dropped_duplicates": b.get("dropped", 0),
+                "status": b.get("status", "not built"),
+            }
+        )
+    return {
+        "built": idx is not None,
+        "built_at": idx.meta.get("built_at") if idx else None,
+        "bbox": idx.meta.get("bbox") if idx else None,
+        "kinds": list(KINDS),
+        "bike_uses": list(BIKE_USES),
+        "sources": sources,
+        "overlays": cfg["overlays"],
+        "hint": None if idx else "run `make layers` (or `make build`)",
+    }
+
+
+@app.get("/linkouts")
+def linkouts() -> dict:
+    """Open-this-view-in URL templates from config/linkouts.yaml (nothing is fetched)."""
+    cfg = load_yaml_config("linkouts.yaml")
+    return {"linkouts": cfg.get("linkouts", [])}
 
 
 @app.get("/health")
