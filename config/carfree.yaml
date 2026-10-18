@@ -1,0 +1,122 @@
+# Car-free classification + routing/loop/suggestion knobs (src/quietloops/carfree.py).
+# Classes: -2 closed to bikes, -1 excluded (not everyday: singletrack / MTB / hiking / rough),
+# 0 road or connector, 1 bike-only, 2 shared bikes + walking, 3 other bike-legal car-free.
+offroad_highways: [cycleway, path, footway, pedestrian, bridleway, track]
+park_road_highways: [service, unclassified, residential]   # car-free only when closed to cars
+bike_legal: ["yes", designated, permissive]   # quoted: YAML reads bare yes/no as booleans
+surfaces:            # OSM surface=*
+  paved: [asphalt, paved, concrete, "concrete:plates", paving_stones, sett, wood, metal]
+  packed: [compacted, fine_gravel, gravel]
+  rough: [dirt, ground, earth, mud, grass, sand, rock, roots, woodchips, unpaved, pebblestone, stone, grass_paver]
+agency_surface:      # layers.geojson `surface`, lowercased + whitespace collapsed; fills only a missing OSM surface
+  paved: [asphalt, paved, concrete, pavers, porouspavement, boardwalk, wood]
+  packed: [gravel, stonedust, stonestonedust, aggregate, unpaved improved]
+  rough: [dirt, natural, unpaved, grass, rocky, roots, "gravel/dirt", dirtstone, loose aggregate, unpaved native, stone, other]
+# OSM tracktype=* standing in for a missing surface (grade1 solid, grade2 mostly gravel);
+# grade3-5 are excluded below
+tracktype_surface: {grade1: paved, grade2: packed}
+corridor_name_regex: "rail[- ]?trail|greenway|towpath|bike ?path|bikeway|multi-?use|traction line|former .*(railroad|railway|rr|nys&w)"
+conflation:
+  buffer_m: 12            # EPSG:32618
+  min_inside: 0.6         # share of the edge length inside the agency feature's buffer
+  sources: [njdep, njsp, mcpc, usgs]        # kind=trail only; bike_use precedence below
+  precedence: [restricted, "no", "yes", unverified]
+  route_sources: [osm_routes]               # route_networks from features with route_tag containing bicycle
+  route_networks: [lcn, rcn, ncn]
+closed:              # cls -2: legally closed to bikes -> weighted and reported like a ban
+  agency_bike_use: ["no", restricted]
+  access: [permit, "no", private]           # unless bicycle in bike_legal
+  agency_yields_to_osm:                     # agency no/restricted ignored only when ALL hold
+    highway: [cycleway]
+    bicycle: [designated]
+    route_network_required: true
+  # closed_reason wording ("<park or source>: <text>"; "access=<value>" for OSM access tags)
+  text: {"no": "no bikes", restricted: "permit only or restricted", access: "access={value}"}
+exclude:             # cls -1: not everyday (singletrack / MTB / hiking / rough)
+  mtb_scale_min: 1
+  mtb_scale_imba_any: true
+  sac_scale_any: true
+  informal: ["yes"]
+  trail_visibility: [intermediate, bad, horrible, "no"]
+  smoothness: [bad, very_bad, horrible, very_horrible, impassable]
+  tracktype: [grade3, grade4, grade5]
+  operator_regex: "jorba"
+  agency_mtb_only: true                     # agency mtb=yes while agency bike_use != yes
+  rough_surface: true                       # OSM rough, or agency rough when OSM has none
+  unknown_surface_unless: [cycleway, corridor_name, route_network]   # name never rescues a ROUGH surface
+not_carfree:         # cls 0 (legal connector, no car-free credit)
+  footway: [sidewalk, crossing]
+connector_max_m: 60  # an excluded (never closed) off-road edge this short with both ends on class-0 roads -> cls 0
+sidepath:
+  buffer_m: 20
+  min_fraction: 0.6  # share of the edge within buffer_m of a routable road edge -> sidepath, cls at best 3
+  road_min_lts: 2    # only roads with traffic count: a rail-trail beside a quiet LTS 1 street stays a bike path
+min_component_m: 400 # car-free networks shorter than this are not indexed for anchors/suggestions
+overrides: []        # [{match: {eid|name|osmid: ...}, cls: 1|2|3|-1, reason: "..."}]; later rules win
+labels: {1: "bike path", 2: "shared bike + walking path", 3: "bike-legal path"}
+stats:
+  trail_run_min_m: 160   # route stats list car-free runs at least this long (route.trails)
+routing:
+  excluded_mult: 10.0
+  closed_mult: 1000.0
+  discount: {1: 0.5, 2: 0.6, 3: 0.8}       # multiplier at carfree=1, linear in the pref
+  min_discount: 0.5
+loops:
+  rank_bonus: 4.0
+  credit: {1: 1.0, 2: 0.85, 3: 0.5}
+  unverified_credit: 0.0
+  anchors:
+    max_components: 12
+    exits: [0.33, 0.66, 1.0]
+    reuse: 1.5
+    reach_factor: 1.1
+    stretch_window: [0.6, 0.92]
+    time_cap_s: 4.0
+    max_extra_lts34_mi: 1.5
+  reserve_slot: {min_pref: 1.0, min_carfree_mi: 0.25}
+  hint_min_carfree_mi: 0.1   # /loops gets carfree_hint when no candidate rides this much car-free
+suggest:
+  search_radius_m: 800
+  min_carfree_gain_m: 400
+  unverified_min_gain_m: 800
+  min_run_m: 300
+  slack_m: 1200
+  pass_gap_m: 1600
+  k_entries: 6
+  max_windows: 8
+  min_added_cap_m: 1609
+  max_added_frac: 0.25
+  max_added_m: 4828
+  max_saved_frac: 0.15
+  max_cost_ratio: 3.0
+  max_net_lts34_m: 160
+  spur_min_m: 500
+  spur_max_m: 3219
+  lts34_weight: 2.0
+  tier_weight: {1: 1.0, 2: 0.85, 3: 0.6}
+  unverified_weight: 0.4
+  min_denominator_m: 805
+  dedupe_jaccard: 0.5
+  max_options: 3
+  time_cap_s: 0.3
+  nearest_limit_mi: 8
+  min_pref: 0.5        # suggestions route with carfree at least this
+  excluded_mult: 1.0e6 # woods trails the route does not already use
+  off_window_mult: 3.0 # route edges outside the window (no backtracking onto them)
+text:
+  through: "At mile {at_mi} the route {relation} the {trail} ({label}): this version {added} and rides {gain} mi more car-free"
+  out_and_back: "At mile {at_mi} the {trail} ({label}) is {near}: this version {added} and rides {gain} mi more car-free (out and back on the trail)"
+  skips: ", skips {lts34} mi of busy road (LTS 3-4) on {road}"
+  unverified: ", bike access not confirmed"
+  sidepath: ", path beside the road: watch driveways"
+  nearest: "Nearest car-free path: {trail}, {mi} mi away by quiet roads{via}"
+  # fill-ins for the templates above
+  relation_crosses: "crosses"
+  relation_passes: "passes near"
+  near_here: "right here"
+  near_away: "{mi} mi away by road"
+  added_more: "adds {mi} mi"
+  added_less: "is {mi} mi shorter"
+  added_same: "is about the same length"
+  via: " (via {road}, busy)"
+  unnamed: "unnamed car-free path"

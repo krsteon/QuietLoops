@@ -1,7 +1,9 @@
 """Array-based routing graph on top of the networkx graph.
 
-Edge cost = length * mult(LTS) * mult(bans) * mult(user prefs) * mult(hills) * mult(stress cap).
-Dijkstra runs on a scipy CSR matrix so a 10-mile loop search stays well under 10 s.
+Edge cost = length * mult(LTS) * mult(bans) * mult(user prefs) * mult(hills) * mult(stress cap)
+* mult(car-free class: trails closed to bikes x1000, woods trails x10, car-free paths discounted
+by the car-free preference). Dijkstra runs on a scipy CSR matrix so a 10-mile loop search stays
+well under 10 s.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
+from . import carfree as cfmod
 from .config import MILE_M, Settings
 
 
@@ -27,6 +30,9 @@ class Prefs:
     stress_cap: int = 4  # LTS above this gets an extra heavy penalty
     avoid_unpaved: bool = False
     morning_commute: bool = False
+    # 0 = car-free paths get no discount (matching, internal default), 0.5 = Prefer (the UI
+    # default), 1 = Seek out; woods / closed trails are penalised whatever this is
+    carfree: float = 0.0
     banned_eids: set[str] = field(default_factory=set)
     preferred_eids: set[str] = field(default_factory=set)
 
@@ -39,20 +45,35 @@ class Prefs:
             stress_cap=int(d.get("stress_cap", 4)),
             avoid_unpaved=bool(d.get("avoid_unpaved", False)),
             morning_commute=bool(d.get("morning_commute", False)),
+            carfree=float(d.get("carfree", 0.0)),
             banned_eids=set(up.get("banned", [])) | set(d.get("banned_eids", [])),
             preferred_eids=set(up.get("preferred", [])) | set(d.get("preferred_eids", [])),
         )
 
 
 class RoutingGraph:
-    def __init__(self, G: nx.MultiDiGraph, settings: Settings, rules: dict):
+    def __init__(
+        self,
+        G: nx.MultiDiGraph,
+        settings: Settings,
+        rules: dict,
+        carfree_cfg: dict | None = None,
+        layers_path=None,
+    ):
+        """carfree_cfg defaults to config/carfree.yaml; layers_path (layers.geojson) adds the
+        agency trail data to the car-free classification (synthetic graphs work without)."""
         self.G = G
         self.settings = settings
         self.rules = rules
+        self.cf_cfg = (
+            carfree_cfg if carfree_cfg is not None else cfmod.load_carfree_config(settings.root)
+        )
+        self.layers_path = layers_path
         self.home_node = G.graph["home_node"]
         self._build_nodes()
         self._build_edges()
         self._build_lookups()
+        cfmod.build_components(self)
         # home uses the same edge-based snapping as every other input point
         self.home = self.snap(settings.home_lat, settings.home_lon)
         self.home_node = int(self.node_ids[self.home])
@@ -99,9 +120,29 @@ class RoutingGraph:
         self.major = np.array([bool(d.get("major")) for *_, d in rows])
         self.eid = np.array([d["eid"] for *_, d in rows], dtype=object)
         self.highway = np.array([str(d.get("highway")) for *_, d in rows], dtype=object)
-        unp = float(self.rules["multipliers"].get("unpaved", 1.5))
-        self.base = self.length * self.lts_mult * self.ban_mult * np.where(self.unpaved, unp, 1.0)
         self.n_edges = n
+        # car-free classes (cached in data/derived/carfree.json); closed trails act as bans
+        cf = cfmod.classify_cached(self.G, self.settings, self.cf_cfg, self.layers_path)
+        cfmod.edge_arrays(self, cf)
+        rc = self.cf_cfg.get("routing") or {}
+        self.closed = self.cf_cls == -2
+        self.banned = self.banned | self.closed
+        unp = float(self.rules["multipliers"].get("unpaved", 1.5))
+        self.base = (
+            self.length
+            * self.lts_mult
+            * self.ban_mult
+            * np.where(self.unpaved, unp, 1.0)
+            * np.where(self.closed, float(rc.get("closed_mult", 1000.0)), 1.0)
+        )
+        # a packed (gravel / stone dust) car-free path costs like LTS 1 pavement when the rider
+        # does not avoid unpaved surfaces and wants car-free paths (weights())
+        self.cf_base = self.length * float(
+            self.rules["multipliers"]["lts"].get(1, self.rules["multipliers"]["lts"].get("1", 1.0))
+        )
+        # agency-only surface data (OSM has none) still marks gravel as unpaved, after the base
+        # weight so the default routing is unchanged; avoid-unpaved and the stats see it
+        self.unpaved = self.unpaved | self.cf_agency_packed
         # reverse-edge lookup: index of the (v,u) edge for each (u,v), -1 if none
         pair_index: dict[tuple[int, int], int] = {}
         for i in range(n):
@@ -140,10 +181,11 @@ class RoutingGraph:
             f"EPSG:{self.settings.metric_epsg}", "EPSG:4326", always_xy=True
         )
         self._build_edge_tree()
-        # "good" via-point candidates: degree >= 2 over LTS<=2 non-banned edges
+        # "good" via-point candidates: degree >= 3 over LTS<=2 non-banned edges that are not
+        # closed or woods trails (a via-point there pulls loops onto hiking trails)
         deg: dict[int, int] = {}
         for i in range(self.n_edges):
-            if self.lts[i] <= 2 and not self.banned[i]:
+            if self.lts[i] <= 2 and not self.banned[i] and self.cf_cls[i] >= 0:
                 deg[int(self.eu[i])] = deg.get(int(self.eu[i]), 0) + 1
                 deg[int(self.ev[i])] = deg.get(int(self.ev[i]), 0) + 1
         good = np.array(sorted(n for n, c in deg.items() if c >= 3), dtype=np.int64)
@@ -201,16 +243,48 @@ class RoutingGraph:
             w *= np.where(self.unpaved, 4.0, 1.0)
         if prefs.morning_commute:
             w *= np.where(self.lts >= 3, 1.6, 1.0)
+        # woods trails (not everyday) always cost x10; closed trails carry x1000 in base
+        rc = self.cf_cfg.get("routing") or {}
+        w *= np.where(self.cf_cls == -1, float(rc.get("excluded_mult", 10.0)), 1.0)
+        disc = self.carfree_discount(prefs)
+        if disc is not None:
+            if not prefs.avoid_unpaved:
+                # packed car-free paths: no unpaved surcharge or +1 LTS bump
+                pk = (disc < 1.0) & self.cf_packed
+                w[pk] *= self.cf_base[pk] / self.base[pk]
+            w *= disc
         mults = self.rules["multipliers"]
         if prefs.banned_eids:
             mask = np.isin(self.eid, list(prefs.banned_eids))
             w *= np.where(mask, float(mults.get("user_ban", 1000.0)), 1.0)
         if prefs.preferred_eids:
             mask = np.isin(self.eid, list(prefs.preferred_eids))
-            w *= np.where(mask, float(mults.get("user_prefer", 0.6)), 1.0)
+            fac = float(mults.get("user_prefer", 0.6))
+            if disc is None:
+                w *= np.where(mask, fac, 1.0)
+            else:  # preferred and car-free: the stronger of the two, not the product
+                w *= np.where(mask, np.minimum(fac, disc) / disc, 1.0)
         if reuse is not None:
             w *= reuse
         return np.maximum(w, 0.01)
+
+    def carfree_discount(self, prefs: Prefs) -> np.ndarray | None:
+        """Per-edge multiplier from the car-free preference (None when it is 0): verified
+        car-free paths that are not banned, closed or banned by the rider get
+        max(min_discount, 1 - carfree * (1 - discount[class]))."""
+        pref = min(max(float(prefs.carfree), 0.0), 1.0)
+        if pref <= 0:
+            return None
+        rc = self.cf_cfg.get("routing") or {}
+        table = {int(k): float(v) for k, v in (rc.get("discount") or {}).items()}
+        floor = float(rc.get("min_discount", 0.5))
+        ok = (self.cf_cls >= 1) & ~self.banned & ~self.cf_unverified
+        if prefs.banned_eids:
+            ok &= ~self.user_banned_mask(prefs)
+        f = np.ones(self.n_edges)
+        for c, d in table.items():
+            f[ok & (self.cf_cls == c)] = max(floor, 1.0 - pref * (1.0 - d))
+        return f
 
     def user_banned_mask(self, prefs: Prefs) -> np.ndarray:
         if not prefs.banned_eids:

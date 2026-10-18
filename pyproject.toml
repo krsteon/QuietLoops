@@ -41,6 +41,7 @@ where = ["src"]
 testpaths = ["tests"]
 addopts = "-q"
 filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning"]
+markers = ["slow: real-graph acceptance tests (they skip without data/derived)"]
 
 [tool.ruff]
 line-length = 100

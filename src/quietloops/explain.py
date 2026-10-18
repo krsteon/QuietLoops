@@ -7,6 +7,10 @@ Notes are ordered by mile marker, e.g.
   Mile 8.4-8.7: steepest climb, 0.3 mi at 7% avg (max 11%), +80 ft
   Mile 9.0-9.6: unpaved (gravel) on Pyramid Mountain Trail
   Mile 2.1-2.5: uses 0.4 mi of a banned road: Paterson-Hamburg Turnpike
+  Mile 3.0-3.4: uses 0.4 mi of a trail closed to bikes: Posts Brook Trail (Norvin Green...)
+  Mile 4.1-4.6: 0.5 mi on Wyanokie Crest Trail, a woods trail (dirt or unknown surface), ...
+  Mile 6.2-8.0: Highlands Rail Trail: bike path, no cars
+  Mile 2.1: Car-free option: the Pequannock River Trail is 0.1 mi away here; see Car-free options
 plus a one-line summary ("Mostly quiet: 92% LTS 1-2; two busy stretches totalling 1.1 mi;
 one major crossing; 640 ft of climbing"). Consecutive edges are grouped by road name and LTS;
 every threshold is in config/explain.yaml.
@@ -27,7 +31,18 @@ from .graph import Prefs, RoutingGraph
 from .routing import Route, _name
 
 WORDS = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
-_ORDER = {"gap": 0, "banned": 1, "crossing": 2, "busy": 3, "unpaved": 4, "climb": 5}
+_ORDER = {
+    "gap": 0,
+    "banned": 1,
+    "closed": 2,
+    "crossing": 3,
+    "busy": 4,
+    "unpaved": 5,
+    "woods": 6,
+    "climb": 7,
+    "carfree": 8,
+    "trail_option": 9,
+}
 
 
 def load_explain_config(root: Path | None = None) -> dict:
@@ -140,8 +155,10 @@ def explain_route(
     prefs: Prefs | None = None,
     cfg: dict | None = None,
     match: dict | None = None,
+    options: list[dict] | None = None,
 ) -> dict:
-    """{"summary": str, "notes": [note, ...]} for a Route; match = MatchResult.to_dict()."""
+    """{"summary": str, "notes": [note, ...]} for a Route; match = MatchResult.to_dict(),
+    options = carfree.trail_options(...)["options"] (a note at each tap-in point)."""
     cfg = cfg if cfg is not None else load_explain_config(rg.settings.root)
     prefs = prefs or Prefs()
     edges = list(route.edges)
@@ -155,7 +172,9 @@ def explain_route(
     data = [rg.edge_data(e) for e in edges]
     names = [_name(d) for d in data]
     user_banned = rg.user_banned_mask(prefs)[ea]
-    banned = rg.banned[ea] | user_banned
+    closed = rg.closed[ea]
+    # trails closed to bikes get their own wording (below), not "banned road"
+    banned = (rg.banned[ea] & ~closed) | user_banned
 
     def mid_ll(i: int) -> tuple[float, float]:
         c = data[i]["geometry"].coords
@@ -202,6 +221,46 @@ def explain_route(
         text = f"uses {_mi(run_m)} mi of a banned road: {names[i]}{mine}"
         notes.append(_note("banned", start[i], end[j - 1], text, "high", mid_ll(i)))
         banned_m += run_m
+
+    # trails closed to bikes: one note per trail and reason
+    closed_m = 0.0
+    keys = [
+        (names[i], str(rg.closed_reason[ea[i]])) if closed[i] and not user_banned[i] else None
+        for i in range(len(edges))
+    ]
+    for i, j in _runs(keys, breaks):
+        run_m = float(length[i:j].sum())
+        if run_m <= 0:
+            continue
+        tname = rg.cf_name[ea[i]] or names[i]
+        text = cfg.get("closed", "uses {mi} mi of a trail closed to bikes: {name} ({reason})")
+        text = text.format(mi=_mi(run_m), name=tname, reason=keys[i][1])
+        notes.append(_note("closed", start[i], end[j - 1], text, "high", mid_ll(i)))
+        closed_m += run_m
+
+    # woods trails (not everyday): singletrack, hiking trails, rough or unknown surface
+    wc = cfg.get("woods", {})
+    excl = rg.cf_cls[ea] == -1
+    keys = [(rg.cf_name[ea[i]] or names[i]) if excl[i] else None for i in range(len(edges))]
+    for i, j in _runs(keys, breaks):
+        run_m = float(length[i:j].sum())
+        if run_m < float(wc.get("min_length_m", 100)):
+            continue
+        tpl = wc.get("text", "{mi} mi on {name}, a woods trail")
+        text = tpl.format(mi=_mi(run_m), name=keys[i])
+        notes.append(_note("woods", start[i], end[j - 1], text, "medium", mid_ll(i)))
+
+    # car-free runs (route.extra["trails"], computed by build_route)
+    notes += _carfree_notes(rg, route, ea, start, cfg.get("carfree", {}))
+    # tap-in options: where the route could hop onto a car-free path
+    for o in options or []:
+        tpl = cfg.get("trail_option", "Car-free option: the {trail} is {near} here")
+        text = tpl.format(trail=o["trail"], near=o.get("near") or "near")
+        at = float(o["at_mi"]) * MILE_M
+        ll = (o["tap"][1], o["tap"][0]) if o.get("tap") else None
+        n = _note("trail_option", at, at, text, "info", ll)
+        n["option_id"] = o.get("id")
+        notes.append(n)
 
     # unpaved stretches (any name), labelled with the main surface and road
     uc = cfg.get("unpaved", {})
@@ -262,8 +321,58 @@ def explain_route(
     notes += _climbs(rg, route, ea, start, end, cfg.get("climbs", {}))
     notes += _gap_notes(rg, match)
     notes.sort(key=lambda n: (n["from_m"], _ORDER.get(n["kind"], 9)))
-    summary = _summary(route, cfg, n_busy, busy_m, banned_m, n_cross, match)
+    summary = _summary(route, cfg, n_busy, busy_m, banned_m, n_cross, match, closed_m)
+    cf_mi = float(route.extra.get("carfree_miles") or 0.0)
+    if cf_mi >= 0.1:
+        tpl = (cfg.get("carfree") or {}).get("summary", "{mi} mi car-free")
+        summary += " · " + tpl.format(mi=f"{cf_mi:.1f}")
     return {"summary": summary, "notes": notes}
+
+
+def _beside_road(rg: RoutingGraph, e: int) -> str | None:
+    """Name of the road a sidepath runs beside (the nearest class-0 road edge)."""
+    if rg._edge_tree is None:
+        return None
+    c = rg.edge_data(e)["geom_m"].coords
+    x, y = c[len(c) // 2][:2]
+    _d, idx = rg._edge_tree.query([x, y], k=min(24, len(rg._edge_owner)))
+    best = None
+    for i in np.atleast_1d(idx):
+        o = int(rg._edge_owner[i])
+        if rg.cf_cls[o] != 0 or rg.highway[o] in set(rg.cf_cfg.get("offroad_highways", [])):
+            continue
+        name = _name(rg.edge_data(o))
+        if not name.startswith("unnamed"):
+            best = name
+            break
+    return best
+
+
+def _carfree_notes(rg: RoutingGraph, route: Route, ea, start, cc: dict) -> list[dict]:
+    out = []
+    min_m = float(cc.get("min_length_m", 160))
+    for t in route.extra.get("trails") or []:
+        a, b = float(t["from_m"]), float(t["to_m"])
+        if b - a < min_m:
+            continue
+        name = t.get("name") or cc.get("unnamed", "car-free path")
+        bits = [cc.get("run", "{trail}: {label}, no cars").format(trail=name, label=t["label"])]
+        inside = (start >= a - 0.5) & (start < b - 0.5)
+        idx = np.nonzero(inside)[0]
+        if t.get("unverified"):
+            bits.append(cc.get("unverified", "bike access not confirmed"))
+        if t.get("sidepath") and len(idx):
+            road = _beside_road(rg, int(ea[idx[len(idx) // 2]])) or "the road"
+            bits.append(cc.get("sidepath", "path beside {road}").format(road=road))
+        # an applied out-and-back on the trail: the turnaround is inside the run
+        if any(int(rg.reverse[ea[k]]) == int(ea[k + 1]) for k in idx if k + 1 < len(ea)):
+            bits.append(cc.get("turnaround", "turn around at the end"))
+        k = int(idx[len(idx) // 2]) if len(idx) else 0
+        c = rg.edge_data(int(ea[k]))["geometry"].coords
+        n = _note("carfree", a, b, "; ".join(bits), "info", c[len(c) // 2])
+        n["cls"] = t["cls"]
+        out.append(n)
+    return out
 
 
 def _climbs(rg, route: Route, ea, start, end, cc: dict) -> list[dict]:
@@ -369,6 +478,7 @@ def _summary(
     banned_m: float,
     n_cross: int,
     match: dict | None,
+    closed_m: float = 0.0,
 ) -> str:
     m = route.miles_by_lts
     total = sum(m.values()) or 1.0
@@ -382,6 +492,8 @@ def _summary(
     parts = [f"{quiet * 100:.0f}% LTS 1–2"]
     if banned_m > 0:
         parts.append(f"uses {_mi(banned_m)} mi of banned road")
+    if closed_m > 0:
+        parts.append(f"uses {_mi(closed_m)} mi of trail closed to bikes")
     if n_busy == 0:
         parts.append("no busy stretches")
     elif n_busy == 1:

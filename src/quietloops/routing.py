@@ -114,7 +114,8 @@ def route_nodes(
 def prune_spurs(rg: RoutingGraph, edges: list[int], protect: set[int] | None = None) -> list[int]:
     """Remove out-and-back stubs (an edge immediately followed by its reverse), which appear
     when a via-point snaps onto a dead end or a side street; the loop stays connected.
-    Stubs that reach a protected node (a must-visit point) are kept."""
+    Stubs that reach a protected node (a must-visit point, the turnaround of a car-free
+    out-and-back) are kept."""
     protect = protect or set()
     out: list[int] = []
     for e in edges:
@@ -136,9 +137,16 @@ def route_points(
 
 
 def build_route(
-    rg: RoutingGraph, edges: list[int], prefs: Prefs, start_node: int | None = None
+    rg: RoutingGraph,
+    edges: list[int],
+    prefs: Prefs,
+    start_node: int | None = None,
+    protect: list[int] | set[int] | None = None,
 ) -> Route:
-    """Compute every stat the UI shows from an edge sequence."""
+    """Compute every stat the UI shows from an edge sequence. protect = node indices the
+    route must keep (manual vias, must-visit points); returned as OSM ids in "protect"."""
+    from .carfree import route_stats
+
     nodes: list[int] = []
     if edges:
         nodes = [int(rg.eu[edges[0]])] + [int(rg.ev[e]) for e in edges]
@@ -150,6 +158,8 @@ def build_route(
         r.geometry = [[lon, lat]]
         r.profile = [[0.0, float(rg.node_elev[start_node]) if start_node is not None else 0.0]]
         r.miles_by_lts = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+        r.extra.update(route_stats(rg, []))
+        r.extra["path"] = [int(rg.node_ids[n]) for n in nodes]
         return r
     ea = np.array(edges)
     lengths = rg.length[ea]
@@ -177,6 +187,11 @@ def build_route(
     r.segments = _segments(rg, edges, banned)
     r.turns = turn_list(rg, edges)
     r.extra["eids"] = [str(rg.eid[e]) for e in edges]
+    # car-free / closed / woods-trail miles and the car-free runs (carfree.py)
+    r.extra.update(route_stats(rg, edges))
+    r.extra["path"] = [int(rg.node_ids[n]) for n in nodes]
+    if protect is not None:
+        r.extra["protect"] = [int(rg.node_ids[n]) for n in protect]
     return r
 
 
@@ -186,8 +201,16 @@ def _violations(rg: RoutingGraph, ea: np.ndarray, banned: np.ndarray) -> list[di
         if not b:
             continue
         d = rg.edge_data(int(e))
-        ids = list(d.get("ban_ids") or []) or ["user"]
         name = _name(d)
+        if rg.closed[e]:  # a trail closed to bikes (agency data or access=permit)
+            reason = str(rg.closed_reason[e] or "closed to bikes")
+            key = f"no_bikes|{name}|{reason}"
+            g = groups.setdefault(
+                key, {"ban": "no_bikes", "reason": reason, "road": name, "miles": 0.0}
+            )
+            g["miles"] += float(rg.length[e]) / MILE_M
+            continue
+        ids = list(d.get("ban_ids") or []) or ["user"]
         for bid in ids:
             key = f"{bid}|{name}"
             g = groups.setdefault(key, {"ban": bid, "road": name, "miles": 0.0})

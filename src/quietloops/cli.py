@@ -1,4 +1,4 @@
-"""Command line: build, layers, stats, loops, route, import, library, explain, serve."""
+"""Command line: build, layers, carfree, stats, loops, route, import, library, explain, serve."""
 
 from __future__ import annotations
 
@@ -25,7 +25,9 @@ def routing_graph() -> RoutingGraph:
         sys.exit("No graph yet: run `quietloops build` (make build) first.")
     t0 = time.time()
     G = load_graph(settings)
-    rg = RoutingGraph(G, settings, load_lts_rules(settings.root))
+    rg = RoutingGraph(
+        G, settings, load_lts_rules(settings.root), layers_path=settings.layers_geojson_path
+    )
     log.info(
         "graph loaded: %d nodes, %d routable edges (%.1fs)",
         len(rg.node_ids),
@@ -54,6 +56,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         _build_layers(settings, refresh=False)
     except Exception as e:  # noqa: BLE001
         log.warning("trail/route layers not built: %s", e)
+    _write_carfree(settings)
 
 
 def _build_layers(settings, refresh: bool) -> None:
@@ -70,8 +73,34 @@ def _build_layers(settings, refresh: bool) -> None:
         )
 
 
+def _write_carfree(settings) -> None:
+    """Classify the graph's edges car-free / closed / woods now (data/derived/carfree.json),
+    so the first route request does not pay the few seconds."""
+    from .carfree import classify_cached, load_carfree_config
+    from .ingest import load_graph
+
+    if not settings.graph_path.exists():
+        return
+    t0 = time.time()
+    res = classify_cached(
+        load_graph(settings),
+        settings,
+        load_carfree_config(settings.root),
+        settings.layers_geojson_path,
+    )
+    print(f"car-free classification: {len(res)} edges ({time.time() - t0:.0f}s)")
+
+
 def cmd_layers(args: argparse.Namespace) -> None:
-    _build_layers(load_settings(), refresh=args.refresh)
+    settings = load_settings()
+    _build_layers(settings, refresh=args.refresh)
+    _write_carfree(settings)
+
+
+def cmd_carfree(_args: argparse.Namespace) -> None:
+    from .carfree import report
+
+    print(report(routing_graph()))
 
 
 def cmd_stats(_args: argparse.Namespace) -> None:
@@ -99,7 +128,11 @@ def cmd_stats(_args: argparse.Namespace) -> None:
 
 def _prefs(args: argparse.Namespace) -> Prefs:
     p = Prefs.from_dict(
-        {"hill_tolerance": getattr(args, "hills", 0.5), "stress_cap": getattr(args, "cap", 4)},
+        {
+            "hill_tolerance": getattr(args, "hills", 0.5),
+            "stress_cap": getattr(args, "cap", 4),
+            "carfree": getattr(args, "carfree", 0.0),
+        },
         load_user_prefs(),
     )
     return p
@@ -124,6 +157,15 @@ def print_candidates(cands: list[dict]) -> None:
             f"repeated {c['repeated_fraction'] * 100:.0f}%"
         )
         print(f"     banned-road violations: {viol}")
+        if "carfree_miles" in c:
+            opts = (c.get("trail_options") or {}).get("options") or []
+            print(
+                f"     car-free {c['carfree_miles']:.2f} mi "
+                f"(closed {c.get('closed_miles', 0):.2f}, "
+                f"woods {c.get('excluded_trail_miles', 0):.2f})   trail options {len(opts)}"
+            )
+            for o in opts:
+                print(f"       option: {o['text']}")
         print(f"     why: {'; '.join(c['reasons'])}")
         if c.get("explain"):
             print(f"     expect: {c['explain']['summary']}")
@@ -268,6 +310,9 @@ def main(argv: list[str] | None = None) -> None:
     ly.add_argument("--refresh", action="store_true", help="re-download every layer source")
     ly.set_defaults(func=cmd_layers)
 
+    cf = sub.add_parser("carfree", help="car-free / closed / woods trail report")
+    cf.set_defaults(func=cmd_carfree)
+
     s = sub.add_parser("stats", help="edge counts by LTS class")
     s.set_defaults(func=cmd_stats)
 
@@ -280,6 +325,13 @@ def main(argv: list[str] | None = None) -> None:
     lp.add_argument("-n", type=int, default=5)
     lp.add_argument("--gpx", default=None, help="directory to write GPX files into")
     lp.add_argument("--json", default=None, help="write candidates JSON here")
+    lp.add_argument(
+        "--carfree",
+        type=float,
+        default=0.5,
+        choices=[0.0, 0.5, 1.0],
+        help="car-free path preference: 0 off, 0.5 prefer (default), 1 seek out",
+    )
     lp.set_defaults(func=cmd_loops)
 
     rt = sub.add_parser("route", help="route through lat,lon points")

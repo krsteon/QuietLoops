@@ -5,7 +5,7 @@ else
 PY ?= .venv/bin/python
 endif
 
-.PHONY: build layers check demo screenshot serve stats test lint install import library
+.PHONY: build layers carfree check demo screenshot serve stats test lint install import library
 
 install:
 	$(PY) -m pip install -e ".[dev]"
@@ -22,6 +22,9 @@ import:
 
 library:
 	$(PY) -m quietloops.cli library
+
+carfree:
+	$(PY) -m quietloops.cli carfree
 
 stats:
 	$(PY) -m quietloops.cli stats
