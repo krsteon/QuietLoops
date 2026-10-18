@@ -6,6 +6,10 @@ busy:
   min_length_m: 160          # ...when at least this long (about 0.1 mi)
   many_lanes: 4              # mention the lane count from this many lanes
   merge_gap_m: 250           # quieter bits of the same road shorter than this stay inside
+  # speed wording: a posted limit (OSM maxspeed tag) vs the class default from
+  # lts_rules.yaml (most NJ county roads have no maxspeed tag in OSM)
+  speed_tagged: "{mph:.0f} mph"
+  speed_assumed: "~{mph:.0f} mph assumed for a {highway} road"
 banned:
   min_length_m: 0            # every banned metre is reported
 unpaved:

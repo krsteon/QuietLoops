@@ -19,6 +19,7 @@
     hoverMarker: null,
     busy: 0,
     mustVisit: null,      // {lat, lon, name} from "Plan a loop through here"
+    tab: "loops",         // the open panel tab
     browse: {
       on: true,           // master toggle (remembered per browser)
       sources: null,      // /browse/sources payload
@@ -87,6 +88,13 @@
     document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("on", s.id === name));
     $("panel").classList.remove("collapsed");
     $("content").scrollTop = 0;
+    const libWas = state.browse.sources ? libraryVisible() : false;
+    state.tab = name;
+    // the rider's own tracks only show in the Library and Trails tabs
+    if (state.browse.sources && map.getLayer("browse-library")) {
+      applyBrowseVisibility();
+      if (libraryVisible() !== libWas) loadBrowse();
+    }
   }
 
   // ---------- map ----------
@@ -559,7 +567,7 @@
     const p = f.properties;
     const eid = p.eid;
     const status = state.userPrefs.banned.includes(eid) ? "banned by you" : state.userPrefs.preferred.includes(eid) ? "preferred by you" : "";
-    const html = `<b>${p.name || p.ref || "unnamed " + p.class}</b><br>LTS ${p.lts} · ${p.class} · ${Math.round(p.maxspeed)} mph · ${p.length_mi} mi${p.banned ? '<br><span style="color:#c62828;font-weight:600">banned by default rules</span>' : ""}${status ? "<br><i>" + status + "</i>" : ""}
+    const html = `<b>${p.name || p.ref || "unnamed " + p.class}</b><br>LTS ${p.lts} · ${p.class} · ${p.maxspeed_tagged ? "" : "~"}${Math.round(p.maxspeed)} mph${p.maxspeed_tagged ? "" : " (assumed, no limit in OSM)"} · ${p.length_mi} mi${p.banned ? '<br><span style="color:#c62828;font-weight:600">banned by default rules</span>' : ""}${status ? "<br><i>" + status + "</i>" : ""}
       <div class="popup-actions"><button data-a="via" class="add-via">+ Via-point here</button></div>
       <div class="popup-actions"><button data-a="ban">Ban</button><button data-a="prefer">Prefer</button><button data-a="clear">Clear</button></div>`;
     const popup = new maplibregl.Popup({ closeButton: true, maxWidth: "260px" }).setLngLat(e.lngLat).setHTML(html).addTo(map);
@@ -591,7 +599,7 @@
     // white casing keeps the trail colours readable over the LTS colours; routes and
     // tours get a tinted casing so they read as "designated" at a glance
     map.addLayer({
-      id: "browse-casing", type: "line", source: "browse",
+      id: "browse-casing", type: "line", source: "browse", filter: ["!=", ["get", "source"], "library"],
       layout: { "line-cap": "round", "line-join": "round" },
       paint: {
         "line-color": ["match", ["get", "kind"], "designated_route", "#d9c2f0", "tour", "#ffd7a8", "#ffffff"],
@@ -622,8 +630,39 @@
     }, "browse-casing");
   }
 
-  function setBrowseVisible(on) {
-    ["browse-casing", "browse-selected", ...BROWSE_LINES].forEach((id) => map.getLayer(id) && map.setLayoutProperty(id, "visibility", on ? "visible" : "none"));
+  // Trails & routes follow the Trails master toggle in every tab. The rider's own tracks are
+  // drawn only in the Library tab and in the Trails tab (when trails are on): over the
+  // Loops / Manual / Route maps they hid the LTS colours and looked like extra candidates.
+  // One switch ("My library" chip = "My tracks on the map") turns them off in both.
+  function libraryVisible() {
+    const b = state.browse, t = state.tab;
+    return !b.off.has("library") && (t === "library" || (t === "trails" && b.on));
+  }
+  function applyBrowseVisibility() {
+    const b = state.browse, lib = libraryVisible();
+    const vis = (id, on) => map.getLayer(id) && map.setLayoutProperty(id, "visibility", on ? "visible" : "none");
+    ["browse-casing", "browse-no", "browse-unverified", "browse-restricted", "browse-yes"].forEach((id) => vis(id, b.on));
+    vis("browse-library", lib);
+    vis("browse-selected", b.on || lib);
+    renderLibShow();
+  }
+  // the source ids to fetch for the current tab and toggles
+  function wantedSources() {
+    const b = state.browse;
+    return enabledSources().filter((s) => (s.id === "library" ? libraryVisible() : b.on)).map((s) => s.id);
+  }
+  function renderLibShow() {
+    const on = !state.browse.off.has("library");
+    $("lib-show").classList.toggle("on", on);
+    $("lib-show-state").textContent = on ? "on" : "off";
+  }
+  function toggleLibraryShown() {
+    const b = state.browse;
+    if (b.off.has("library")) b.off.delete("library"); else b.off.add("library");
+    remember("browse.off", [...b.off]);
+    renderBrowseChips();
+    applyBrowseVisibility();
+    loadBrowse();
   }
 
   async function initBrowse() {
@@ -632,6 +671,7 @@
     b.off = new Set(recall("browse.off", []));
     b.overlays = new Set(recall("browse.overlays", []));
     $("browse-toggle").addEventListener("click", () => { b.on = !b.on; remember("browse.on", b.on); applyBrowseToggle(); });
+    $("lib-show").addEventListener("click", toggleLibraryShown);
     $("open-in").addEventListener("click", openLinkouts);
     $("linkout-close").addEventListener("click", closeLinkouts);
     $("linkout-sheet").addEventListener("click", (e) => { if (e.target.id === "linkout-sheet") closeLinkouts(); });
@@ -652,11 +692,11 @@
     const b = state.browse;
     $("browse-toggle").classList.toggle("on", b.on);
     $("browse-toggle-state").textContent = b.on ? "on" : "off";
-    setBrowseVisible(b.on);
-    if (!b.on) { map.getSource("browse").setData(empty); b.shown = 0; closeTrailPopup(); }
+    applyBrowseVisibility();
+    if (!b.on) closeTrailPopup();
     updateBrowseAttribution();
     renderBrowseStatus();
-    if (b.on) loadBrowse();
+    loadBrowse();  // trails when on; the library tracks alone when only they are shown
   }
 
   function enabledSources() {
@@ -690,6 +730,7 @@
           remember("browse.off", [...b.off]);
           c.classList.toggle("on", !b.off.has(s.id));
           updateBrowseAttribution();
+          applyBrowseVisibility();
           loadBrowse();
         });
         row.appendChild(c);
@@ -755,7 +796,7 @@
 
   function scheduleBrowse() {
     const b = state.browse;
-    if (!b.on) return;
+    if (!browseReady()) return;
     clearTimeout(b.timer);
     b.timer = setTimeout(loadBrowse, 300);
   }
@@ -765,8 +806,8 @@
 
   async function loadBrowse() {
     const b = state.browse;
-    if (!b.on || !browseReady()) return;
-    const srcs = enabledSources().map((s) => s.id);
+    if (!browseReady()) return;
+    const srcs = wantedSources();
     if (b.abort) b.abort.abort();
     if (!srcs.length) { map.getSource("browse").setData(empty); b.shown = 0; renderBrowseStatus(); return; }
     const bb = map.getBounds();
@@ -778,7 +819,7 @@
       const r = await fetch("/browse?" + q, { signal: b.abort.signal });
       if (!r.ok) throw new Error(r.statusText);
       const fc = await r.json();
-      if (!b.on) return;
+      if (!wantedSources().length) return;
       map.getSource("browse").setData(fc);
       b.shown = fc.features.length;
       b.truncated = !!fc.truncated;
@@ -799,7 +840,7 @@
   // Tap precedence: in the Manual tab a tap keeps its road ban/prefer/via-point meaning (the
   // trail layer is only drawn there); in every other tab a tap near a trail line opens its card.
   function onBrowseClick(e) {
-    if (manualActive() || !state.browse.on) return;
+    if (manualActive()) return;  // hidden layers (toggle off, other tab) return no hits
     const p = e.point, pad = 8;
     const hits = map.queryRenderedFeatures([[p.x - pad, p.y - pad], [p.x + pad, p.y + pad]], { layers: BROWSE_LINES });
     if (!hits.length) return;
@@ -814,9 +855,11 @@
     closeTrailPopup();
     map.setFilter("browse-selected", ["==", ["get", "id"], p.id]);
     const meta = [KIND_ONE[p.kind] || p.kind, p.date, (p.length_m / 1609.344).toFixed(1) + " mi"].filter(Boolean).map(esc).join(" · ");
+    const url = safeUrl(p.url);
     const html = `<div class="trail-card"><b>${esc(p.name)}</b>
       <div class="meta">${meta}</div>
-      <div class="src">My library (imported from ${esc(p.origin)})</div>
+      ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open the original ↗</a>` : ""}
+      <div class="src">My library (imported from ${esc(p.origin)})${p.attribution ? " · " + esc(p.attribution) : ""}</div>
       <button class="plan-loop">What to expect</button></div>`;
     trailPopup = new maplibregl.Popup({ closeButton: true, maxWidth: "270px" }).setLngLat(lngLat).setHTML(html).addTo(map);
     trailPopup.on("close", () => { if (map.getLayer("browse-selected")) map.setFilter("browse-selected", ["==", ["get", "id"], ""]); });
@@ -943,8 +986,13 @@
     loadLibrary();
   }
 
+  let libraryLoaded = false;
   async function loadLibrary() {
     try { state.library = await (await api("/library")).json(); } catch (e) { return; }
+    // the import form starts open only while the library is empty; returning riders see
+    // their routes first (the form is one tap away, drag-and-drop works anywhere)
+    if (!libraryLoaded) $("import-box").open = !state.library.entries.length;
+    libraryLoaded = true;
     renderLibrary();
   }
 
@@ -990,12 +1038,17 @@
           const d = await r.json().catch(() => ({}));
           if (!r.ok) throw new Error(d.detail || r.statusText);
           lines.push(`${f.name}: ${d.summary}`);
-        } catch (e) { lines.push(`${f.name}: ${e.message}`); }
+        } catch (e) {
+          // the server's message already names the file and says what to do
+          lines.push(e.message.startsWith(f.name) ? e.message : `${f.name}: ${e.message}`);
+        }
       }
     } finally { busy(false); }
     importStatus(lines.join("\n"));
     state.imports += 1;
     await refreshAfterLibraryChange();
+    // fold the form away so the list (with the new entry) is in view on a phone
+    if (state.library.entries.length) $("import-box").open = false;
   }
 
   async function importUrl() {

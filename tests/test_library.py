@@ -15,9 +15,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from quietloops import library as libmod
-from quietloops.library import Library, UnreadableFile, load_library_config, sniff
+from quietloops.config import load_settings
+from quietloops.library import Library, UnreadableFile, load_library_config, local_date, sniff
 
-LAT, LON = 40.9944, -74.3350
+# tracks start at home (config/settings.toml), the only place its coordinates live
+LAT, LON = load_settings().home_lat, load_settings().home_lon
 
 
 def pts(n=20, lat=LAT, lon=LON, step=0.0005):
@@ -338,6 +340,13 @@ def test_rwgps_connector_with_key(lib):
     rep = res["report"]
     assert len(rep["duplicates"]) == 1 and rep["imported"][0]["kind"] == "club_route"
     assert rep["imported"][0]["date"] == "2024-08-01"
+    # the route already in the library was not fetched again (no credentials re-sent)
+    assert [c[0].rsplit("/", 2)[-2] for c in calls] == ["routes", "collections", "trips"]
+    trip = lib.get(rep["imported"][0]["id"])
+    assert trip["attribution"] == "Trip on Ride with GPS by user #?"
+    assert lib.features_in_bbox((LON - 1, LAT - 1, LON + 1, LAT + 1))[0]["properties"][
+        "attribution"
+    ].endswith("by user #?")
 
 
 # ---------- API ----------
@@ -472,3 +481,116 @@ def test_gpx_roundtrip_matches_the_generated_route(rg, settings, tmp_path, monke
     for key in ("turns", "profile", "segments", "geometry"):
         assert got[key]
     assert got["violations"] == d["violations"]
+
+
+# ---------- damaged files, batching, dates, browse ----------
+def test_corrupt_members_are_skipped_not_fatal(lib, tmp_path):
+    good = gzip.compress(gpx([pts(10, lat=LAT + 0.03)]))
+    rows = [
+        ("1", "May 1, 2024, 10:00:00 AM", "A", "Ride", "activities/1.gpx.gz"),
+        ("2", "May 2, 2024, 10:00:00 AM", "B", "Ride", "activities/2.gpx.gz"),
+        ("3", "May 3, 2024, 10:00:00 AM", "C", "Ride", "activities/3.kml"),
+        ("4", "May 4, 2024, 10:00:00 AM", "D", "Ride", "activities/4.gpx.gz"),
+    ]
+    csv_text = "Activity ID,Activity Date,Activity Name,Activity Type,Filename\n" + "\n".join(
+        ",".join(f'"{v}"' for v in r) for r in rows
+    )
+    bad_kml = KML.replace(b"<coordinates>", b"<coordinates>abc,def ")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("activities.csv", csv_text)
+        z.writestr("activities/1.gpx.gz", gzip.compress(gpx([pts(10)])))
+        z.writestr("activities/2.gpx.gz", good[: len(good) // 2])  # truncated download
+        z.writestr("activities/3.kml", bad_kml)  # coordinates that are not numbers
+        z.writestr("activities/4.gpx.gz", gzip.compress(gpx([pts(10, lat=LAT + 0.05)])))
+    rep = lib.import_bytes(buf.getvalue(), "export.zip")
+    assert sorted(e["name"] for e in rep.imported) == ["A", "D"]
+    assert sorted(s["name"] for s in rep.skipped) == ["B", "C"]
+    # a zip whose member data is damaged (CRC / deflate error) and the same files in a folder
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("x.gpx", gpx([pts(200, lat=LAT + 0.07)]))
+        z.writestr("y.gpx", gpx([pts(10, lat=LAT + 0.08)]))
+    data = bytearray(raw.getvalue())
+    data[60:90] = bytes(30)  # inside x.gpx's compressed data
+    rep = lib.import_bytes(bytes(data), "damaged.zip")
+    assert [e["filename"] for e in rep.imported] == ["y.gpx"] and rep.skipped[0]["name"] == "x.gpx"
+    folder = tmp_path / "rides"
+    folder.mkdir()
+    (folder / "bad.gpx.gz").write_bytes(good[:40])
+    (folder / "bad.kml").write_bytes(bad_kml)
+    (folder / "ok.gpx").write_bytes(gpx([pts(10, lat=LAT + 0.09)]))
+    rep = lib.import_path(folder)
+    assert len(rep.imported) == 1 and len(rep.skipped) == 2
+    with pytest.raises(UnreadableFile):
+        lib.import_bytes(good[:40], "ride.gpx.gz")
+
+
+def test_archive_writes_the_index_once(lib, monkeypatch):
+    saves = []
+    real = Library._save
+    monkeypatch.setattr(Library, "_save", lambda self, idx: (saves.append(1), real(self, idx)))
+    rep = lib.import_bytes(strava_zip(), "export_123.zip")
+    assert len(rep.imported) == 3 and len(saves) == 1
+    lib.import_bytes(strava_zip(), "export_123.zip")  # all duplicates: nothing to write
+    assert len(saves) == 1
+
+
+def test_dates_are_local_at_home(lib):
+    assert lib.settings.timezone == "America/New_York"
+    # 9:30 pm EDT on May 1 is 01:30 UTC on May 2
+    assert local_date("2024-05-02T01:30:00+00:00", "America/New_York") == "2024-05-01"
+    assert local_date("2024-05-02T01:30:00Z", "America/New_York") == "2024-05-01"
+    assert local_date("2024-05-02T01:30:00", "America/New_York") == "2024-05-01"  # naive = UTC
+    assert local_date("2024-01-10T23:30:00-05:00", "America/New_York") == "2024-01-10"
+    assert local_date(None, "America/New_York") is None
+    assert local_date("2024-05-02T01:30:00Z", "Not/AZone") == "2024-05-02"
+    line = pts(10)
+    data = gpx([line]).replace(b"2024-05-01T10:", b"2024-05-02T01:")
+    (e,) = lib.import_bytes(data, "evening.gpx").imported
+    assert e["date"] == "2024-05-01" and e["started_at"].startswith("2024-05-02T01:00")
+
+
+def test_browse_features_are_simplified_for_the_zoom(lib):
+    wiggle = [(LON + i * 0.0002, LAT + (0.00003 if i % 2 else 0.0)) for i in range(200)]
+    lib.import_bytes(gpx([wiggle]), "wiggle.gpx")
+    box = (LON - 0.05, LAT - 0.05, LON + 0.05, LAT + 0.05)
+    (full,) = lib.features_in_bbox(box)
+    (z11,) = lib.features_in_bbox(box, zoom=11)
+    n_full = sum(len(x) for x in full["geometry"]["coordinates"])
+    n_z11 = sum(len(x) for x in z11["geometry"]["coordinates"])
+    assert n_z11 < n_full / 10 and n_z11 >= 2
+    # zoomed in on the start: only the part of the track around the view comes back
+    near = (LON - 0.001, LAT - 0.001, LON + 0.002, LAT + 0.001)
+    (part,) = lib.features_in_bbox(near, zoom=16)
+    xs = [x for line in part["geometry"]["coordinates"] for x, _y in line]
+    assert max(xs) <= near[2] + 0.75 * (near[2] - near[0]) + 1e-9 < wiggle[-1][0]
+    # the parsed index is shared between reads and reloaded after a write
+    first = lib._read()
+    assert lib._read() is first
+    lib.import_bytes(gpx([pts(10, lat=LAT + 0.01)]), "second.gpx")
+    assert lib._read() is not first and len(lib.entries()) == 2
+
+
+def test_api_browse_counts_library_tracks_toward_the_limit(lib_client):
+    c = lib_client
+    for i in range(3):
+        c.post(
+            "/library/import",
+            params={"filename": f"r{i}.gpx"},
+            content=gpx([pts(10 + 5 * i, lat=LAT + 0.001 * i)]),
+        )
+    box = f"{LON - 0.05},{LAT - 0.05},{LON + 0.05},{LAT + 0.05}"
+    b = c.get("/browse", params={"bbox": box, "limit": 2, "zoom": 12}).json()
+    assert len(b["features"]) == 2 and b["total"] == 3 and b["truncated"]
+    # longest first when over the limit
+    lengths = [f["properties"]["length_m"] for f in b["features"]]
+    assert lengths == sorted(lengths, reverse=True)
+    r = c.post("/library/import", params={"filename": "junk.gpx"}, content=b"<gpx><trk>")
+    assert r.status_code == 422
+    detail = r.json()["detail"]
+    assert detail.startswith("junk.gpx couldn't be imported") and "Export it again" in detail
+    assert "line 1, column" not in detail  # the parser detail stays in the server log
+    gz = gzip.compress(gpx([pts(10)]))
+    r = c.post("/library/import", params={"filename": "cut.gpx.gz"}, content=gz[:30])
+    assert r.status_code == 422

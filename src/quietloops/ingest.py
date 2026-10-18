@@ -269,6 +269,8 @@ def annotate(G: nx.MultiDiGraph, settings: Settings, rules: dict) -> None:
         d["major"] = stress.is_major_road(tags)
         d["unpaved"] = stress.is_unpaved(tags, rules)
         d["maxspeed_mph"] = stress.effective_maxspeed(tags, rules)
+        # False = maxspeed_mph is the class default from lts_rules.yaml, not a posted limit
+        d["maxspeed_tagged"] = stress.parse_maxspeed(tags.get("maxspeed")) is not None
         d["lanes_n"] = stress.effective_lanes(tags, rules)
         d["name"] = _clean(d.get("name"))
         d["ref"] = _clean(d.get("ref"))
@@ -296,6 +298,7 @@ KEEP_EDGE_ATTRS = {
     "major",
     "unpaved",
     "maxspeed_mph",
+    "maxspeed_tagged",
     "lanes_n",
     "name",
     "ref",
@@ -537,6 +540,7 @@ def export_stress_geojson(G: nx.MultiDiGraph, settings: Settings) -> Path:
                     "ref": _scalar(d.get("ref")),
                     "class": _scalar(d.get("highway")),
                     "maxspeed": d["maxspeed_mph"],
+                    "maxspeed_tagged": bool(d.get("maxspeed_tagged")),
                     "surface": _scalar(d.get("surface")),
                     "grade": round(d.get("max_grade", 0.0), 3),
                     "length_mi": round(d["length_m"] / MILE_M, 3),

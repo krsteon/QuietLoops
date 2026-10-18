@@ -4,15 +4,21 @@ browse the trails & routes layer (tap a trail, plan a loop through it, open the
 "Open this view in..." sheet), import a GPX of the first loop through the Library tab, match
 it and show its "What to expect" notes, and save screenshots to docs/screenshots/.
 
+The server's route library is an empty temporary folder (QUIETLOOPS_LIBRARY_DIR), so the
+committed screenshots never show the rider's own rides and the run never writes into
+data/library; each screen size imports the GPX fresh and deletes it again.
+
 Run with `make screenshot` (needs `python -m playwright install chromium` once).
 """
 
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -30,8 +36,8 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def start_server(port: int) -> subprocess.Popen:
-    env = {**os.environ, "QUIETLOOPS_ROOT": str(ROOT)}
+def start_server(port: int, library_dir: Path) -> subprocess.Popen:
+    env = {**os.environ, "QUIETLOOPS_ROOT": str(ROOT), "QUIETLOOPS_LIBRARY_DIR": str(library_dir)}
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -284,7 +290,8 @@ def run_library(page: Page, label: str, gpx: dict) -> None:
     )
     status = page.inner_text("#import-status")
     print(f"{label}: import -> {status!r}")
-    assert gpx["name"] in status and "imported" in status, status
+    # a real import, not "imported 0, duplicates 1" (the library starts empty)
+    assert gpx["name"] in status and re.search(r"imported [1-9]", status), status
     # the imported track is drawn by the browse layer ("My library") when its area is in view
     page.evaluate(
         "(n) => { const q = window.quietloops, e = q.state.library.entries.find(x => x.name === n);"
@@ -331,12 +338,18 @@ def run_library(page: Page, label: str, gpx: dict) -> None:
     page.locator("#r-expect").scroll_into_view_if_needed()
     page.wait_for_timeout(500)
     capture(page, "10-what-to-expect", label)
+    # the next screen size imports the same GPX again: remove it so that is a fresh import
+    gone = page.evaluate(
+        f"async () => (await fetch('/library/{eid}', {{method: 'DELETE'}})).status"
+    )
+    assert gone == 200, gone
 
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     port = free_port()
-    proc = start_server(port)
+    library = tempfile.TemporaryDirectory(prefix="quietloops-shots-")
+    proc = start_server(port, Path(library.name))
     base = f"http://127.0.0.1:{port}"
     try:
         with sync_playwright() as p:
@@ -350,6 +363,7 @@ def main() -> None:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+        library.cleanup()
 
 
 if __name__ == "__main__":

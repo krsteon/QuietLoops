@@ -216,3 +216,55 @@ that `config/layers.yaml` already cites):
     (sliced from the route geometry by the note's metres, which match `route.profile`) or the
     crossing point and zooms there. Library tracks are also a browse source ("My library"
     chip, indigo / purple / magenta by kind) and win the tap over trails.
+
+Review fixes for the route library / explain round:
+
+41. **Matching pieces and gaps stay paired**: a piece that prunes to nothing (a short
+    out-and-back such as a driveway roll-out recorded as its own segment) is dropped together
+    with its gap, which is merged into the next kept piece's gap (or into the lead / tail gap).
+    It used to raise in `zip(strict=True)` and `/library/{id}/match` returned 500. A gap
+    between separate track lines now counts the straight hop between them (it was 0 m); when
+    almost nothing was recorded in between (< `min_run_m`) it is a "recording gap" (`dropout`)
+    and the note says "the track jumps X mi with no GPS points". Matched routes carry
+    `geometry_breaks`, and the GPX export starts a new `<trkseg>` at each piece, so a device
+    never follows a straight line across a gap.
+42. **Damaged files are skipped, never fatal**: truncated .gz, corrupt zip members (CRC, deflate,
+    encrypted) and KML with non-numeric coordinates raise `UnreadableFile`, so one bad Strava
+    activity is a counted skip and the rest of the archive / folder imports; a single bad
+    upload is a 422 with a plain message ("<file> couldn't be imported (...). Export it again
+    as a GPX, FIT or TCX file ...") and the parser detail goes to the server log only.
+43. **Library storage for big archives**: geometry moved out of `index.json` into
+    `data/library/lines/<id>.json` (an old index with inline lines is migrated on the next
+    write); one import call (file, zip, Strava archive, folder) writes the index once; readers
+    share a parsed index reloaded when the file changes. `/browse` simplifies library tracks to
+    half a pixel per whole zoom level (cached), clips them to the view + 25 % at any zoom, and
+    counts them toward `limit` (longest first). Measured with 500 synthetic 25-mile rides:
+    archive import 126 s -> 15 s, index 23 MB -> 0.2 MB, `/browse` with all 500 in view
+    2.9 s / 23 MB -> 0.2-0.3 s / 0.7-1.7 MB.
+44. **Ride dates are local**: files store UTC, so an evening ride in NJ was listed as the next
+    day. `[home].timezone` in settings.toml (America/New_York) converts start times before
+    taking the date (no offset = UTC, as Strava's activities.csv). `tzdata` is a Windows-only
+    dependency (zoneinfo has no system zones there); an unknown zone falls back to UTC.
+45. **Posted vs assumed speeds**: only ~6 % of edges carry an OSM `maxspeed` tag (5 of 106
+    primary/secondary/tertiary ways around Butler), the rest use the class default from
+    lts_rules.yaml. Ingest now keeps `maxspeed_tagged`; "What to expect" prints "35 mph" only
+    for a posted limit and "~45 mph assumed for a primary road" otherwise (wording in
+    config/explain.yaml), and the road popup says "(assumed, no limit in OSM)". Needs
+    `make build` (an older graph shows every speed as assumed).
+46. **Library tracks on the map only in the Library and Trails tabs**: over the Loops / Manual /
+    Route maps they hid the LTS colours and read as extra loop candidates. One switch, shown
+    as the "My library" chip in Trails and "My tracks on the map" in Library, turns them off
+    in both; in the Library tab they show even when the Trails master toggle is off. The
+    Library tab lists the routes first; the import form is a fold-out that starts open only
+    while the library is empty and folds after an import. Library cards show a link to the
+    original and the item's credit.
+47. **Source details are config**: Strava activities.csv column names, date formats and the
+    activity URL, and the Ride with GPS item URL, response keys, field names and credit line
+    (`"{what} on Ride with GPS by user #{user_id}"`; API v1 route/trip objects only carry
+    `user_id`, no display name) live in config/library.yaml with no literal fallbacks in code.
+    A Ride with GPS item already in the library (by URL) is not fetched again.
+48. **Screenshots never touch the rider's library**: `make screenshot` runs the server with
+    `QUIETLOOPS_LIBRARY_DIR` (new env override of `[data].library_dir`) pointing at an empty
+    temp folder, asserts a real import (`imported [1-9]`), and deletes the entry after each
+    screen size so both sizes import fresh. The entries that earlier runs wrote into
+    `data/library` (generated loops only, no real rides) were left in place.

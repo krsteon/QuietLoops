@@ -1,7 +1,8 @@
 """Plain-language "What to expect" notes for any Route (generated, manual or imported).
 
 Notes are ordered by mile marker, e.g.
-  Mile 3.2-4.0: 0.8 mi on Main Street (LTS 3, 35 mph)
+  Mile 3.2-4.0: 0.8 mi on Main Street (LTS 3, 35 mph)       (a posted limit from OSM)
+  Mile 4.4-4.7: 0.3 mi on Union Avenue (LTS 4, ~45 mph assumed for a primary road)
   Mile 6.1: crosses Hamburg Turnpike (CR 694) at Boonton Avenue (major road crossing)
   Mile 8.4-8.7: steepest climb, 0.3 mi at 7% avg (max 11%), +80 ft
   Mile 9.0-9.6: unpaved (gravel) on Pyramid Mountain Trail
@@ -109,6 +110,21 @@ def _busy_runs(
     return out
 
 
+def _speed_text(data: list[dict], hot: list[int], bc: dict) -> str | None:
+    """The posted limit where OSM has one (the fastest tagged edge); otherwise say that the
+    speed is the road class's assumed default (maxspeed_mph falls back to lts_rules.yaml)."""
+    tagged = [float(data[k]["maxspeed_mph"]) for k in hot if data[k].get("maxspeed_tagged")]
+    if tagged:
+        return bc.get("speed_tagged", "{mph:.0f} mph").format(mph=max(tagged))
+    k = max(hot, key=lambda k: float(data[k].get("maxspeed_mph") or 0))
+    mph = float(data[k].get("maxspeed_mph") or 0)
+    if not mph:
+        return None
+    highway = str(data[k].get("highway") or "road").replace("_", " ")
+    tpl = bc.get("speed_assumed", "~{mph:.0f} mph assumed for a {highway} road")
+    return tpl.format(mph=mph, highway=highway)
+
+
 def _longest(values: list, weights: np.ndarray):
     """The value covering the most length (None values ignored)."""
     tally: dict = {}
@@ -160,12 +176,12 @@ def explain_route(
         if float(length[hot].sum()) < float(bc.get("min_length_m", 160)):
             continue
         classes = sorted({int(lts[k]) for k in hot})
-        speed = max(float(data[k].get("maxspeed_mph") or 0) for k in hot)
         lanes = max(int(data[k].get("lanes_n") or 0) for k in hot)
         cls = f"LTS {classes[0]}" if len(classes) == 1 else f"LTS {classes[0]}\u2013{classes[-1]}"
         bits = [cls]
+        speed = _speed_text(data, hot, bc)
         if speed:
-            bits.append(f"{speed:.0f} mph")
+            bits.append(speed)
         if lanes >= int(bc.get("many_lanes", 4)):
             bits.append(f"{lanes} lanes")
         text = f"{_mi(run_m)} mi on {names[i]} ({', '.join(bits)})"

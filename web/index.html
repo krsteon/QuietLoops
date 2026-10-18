@@ -81,7 +81,11 @@
   #r-expect-list li small { color: var(--muted); }
 
   /* library tab */
-  .drop { border: 2px dashed #c9c9cf; border-radius: 12px; padding: 10px 12px; margin-top: 4px; }
+  .drop { border: 2px dashed #c9c9cf; border-radius: 12px; padding: 4px 12px; margin-top: 4px; }
+  .drop summary { padding: 10px 0; margin: 0; }
+  .drop[open] summary { margin-bottom: 2px; }
+  #lib-show { margin-top: 4px; font-weight: 600; }
+  #lib-show small { font-weight: 400; }
   .drop.over, body.dragging .drop { border-color: var(--accent); background: #e8f0fe; }
   .filebtn { position: relative; display: flex; align-items: center; justify-content: center; min-height: 44px; border-radius: 10px; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; margin: 8px 0; }
   .filebtn input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
@@ -130,6 +134,8 @@
   .must-visit { display: none; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 0 0; padding: 6px 6px 6px 10px; border: 1px solid #c6dafc; background: #e8f0fe; border-radius: 10px; font-size: 13px; }
   .must-visit button { min-height: 32px; padding: 0 10px; font-size: 13px; flex: none; }
   .trail-card { max-width: 250px; }
+  /* the popup's close button sits in the top-right corner: long names wrap before it */
+  .trail-card > b:first-child { display: block; padding-right: 18px; overflow-wrap: anywhere; }
   .trail-card .meta { color: var(--muted); font-size: 12px; margin: 2px 0 4px; }
   .trail-card .status { font-weight: 600; margin: 4px 0; display: flex; align-items: center; gap: 6px; }
   .trail-card .src { color: var(--muted); font-size: 11px; margin-top: 6px; }
@@ -276,9 +282,11 @@
     </section>
 
     <section id="library" class="tab">
-      <div id="drop-zone" class="drop">
-        <b>Import a ride or route</b>
-        <p class="hint">GPX, FIT, TCX or KML files, or your Strava archive (.zip). Drop files here on a computer. They are kept in data/library on the QuietLoops server, nowhere else.</p>
+      <!-- open while the library is empty; folded once there are routes, so a returning
+           rider sees the list first (app.js) -->
+      <details id="import-box" class="drop">
+        <summary>Import a ride or route…</summary>
+        <p class="hint">GPX, FIT, TCX or KML files, or your Strava archive (.zip). Drop files anywhere on a computer. They are kept in data/library on the QuietLoops server, nowhere else.</p>
         <label class="filebtn">Choose files…<input id="import-file" type="file" multiple></label>
         <select id="import-kind" aria-label="What kind of route">
           <option value="">Kind: automatic</option>
@@ -286,10 +294,11 @@
           <option value="saved_route">A route I saved</option>
           <option value="club_route">A club route</option>
         </select>
-      </div>
-      <label class="field">Or paste a link (Ride with GPS imports with your own API key; other sites are saved as bookmarks)</label>
-      <div class="row"><input id="import-url" type="url" inputmode="url" placeholder="https://ridewithgps.com/routes/…"><button id="import-url-go" class="small">Add</button></div>
+        <label class="field">Or paste a link (Ride with GPS imports with your own API key; other sites are saved as bookmarks)</label>
+        <div class="row"><input id="import-url" type="url" inputmode="url" placeholder="https://ridewithgps.com/routes/…"><button id="import-url-go" class="small">Add</button></div>
+      </details>
       <p id="import-status" class="hint"></p>
+      <button id="lib-show" class="switch small"><span>My tracks on the map <small class="hint">(Library and Trails tabs)</small></span><span id="lib-show-state">on</span></button>
       <h3>My library <small id="lib-count" class="hint"></small></h3>
       <div id="lib-list"><p class="hint">Nothing imported yet.</p></div>
       <h3 id="bm-title" style="display:none">Saved links</h3>

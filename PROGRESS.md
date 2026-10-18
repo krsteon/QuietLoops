@@ -83,25 +83,33 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
 - **Route library + "What to expect"** (`library.py`, `matching.py`, `explain.py`): import GPX,
   FIT, TCX, KML/KMZ, .gz, zips and the Strava archive (cycling activity types only) into
   `data/library/` (gitignored, deduped by sha256), from the CLI (`make import`) or the UI
-  "Library" tab (file picker that works with iPhone Files, drag-and-drop on desktop, paste a
-  link). Ride with GPS links import through the official API v1 only with the rider's own key
+  "Library" tab (routes listed first; a fold-out import form with a file picker that works
+  with iPhone Files, drag-and-drop on desktop, paste a link). Damaged files (truncated .gz,
+  corrupt zip members, bad KML) are counted skips, never a failed archive. Geometry lives in
+  `data/library/lines/<id>.json`, so a 500-ride Strava archive imports in ~15 s; dates are
+  local at home (`[home].timezone`). Ride with GPS links import through the official API v1 only with the rider's own key
   in `config/secrets.toml`; every other link is a bookmark with an export hint, never fetched.
   An imported track is map-matched in order onto the graph (~0.2 s per 10 mi; a generated
   loop exported as GPX re-matches 100 %) into the same Route stats as generated loops, with
   match quality and gaps where the track leaves the 10-mile graph. Every route (generated,
   manual, imported) gets a one-line summary and mile-marked notes: busy stretches by road
-  and LTS with speed limit, banned roads, major crossings, climbs, unpaved, gaps; shown as
-  "What to expect" in the route card (tap a note to highlight the stretch). Library tracks
-  also show in the Trails tab ("My library" chip). Endpoints: `POST /library/import`
+  and LTS with the posted speed limit (or "~45 mph assumed for a primary road" when OSM has
+  no maxspeed tag, which is most county roads), banned roads, major crossings, climbs, unpaved, gaps; shown as
+  "What to expect" in the route card (tap a note to highlight the stretch). Matched tracks
+  with gaps export one GPX `<trkseg>` per piece. Library tracks are drawn in the Library and
+  Trails tabs only ("My tracks on the map" switch = "My library" chip), not over loop
+  planning. Endpoints: `POST /library/import`
   (raw body + `?filename=`, 60 MB cap), `POST /library/import-url`, `GET /library`,
   `GET|DELETE /library/{id}`, `POST /library/{id}/match` (503 without a graph); `/route` and
   `/loops` responses carry `explain`.
-- **Tests** (`make check`, 140 passed, 1 skipped): library parsers (GPX segments, TCX
+- **Tests** (`make check`, 147 passed, 1 skipped): library parsers (GPX segments, TCX
   whitespace / missing positions, an in-test FIT encoder, KML/KMZ, gz, zips), dedupe, Strava
   archive filtering, links (RWGPS without a key, with a fake connector, other sites never
   fetched), /library API (size cap, 422, 503 without graph, browse bbox), explain notes on a
   synthetic road (grouping, thresholds from config, mile markers, crossing, summary), ordered
-  matching incl. gaps, and a GPX round trip on the real graph; earlier:
+  matching incl. gaps, and a GPX round trip on the real graph; dropped out-and-back pieces,
+  recording gaps + GPX segments, damaged archive members, one index write per archive,
+  local dates, zoom-simplified / clipped / limited library browse, posted vs assumed speeds; earlier:
   browse layers (ArcGIS paging + field mapping with a
   fake fetcher, NJDEP 'U' -> unverified, overrides, KML parse, metric dedupe, cache-first
   build + refresh, /browse validation/filtering/empty, /browse/sources, link-out config); LTS table, tile math, graph connectivity, ban edges,
@@ -112,8 +120,9 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
 - **Screenshots** (`make screenshot`): 01-04 as before, plus 05 trails browse, 06 trail card,
   07 loop through a tapped trail, 08 "Open this view in..." sheet, phone and desktop; the
   script asserts trail features rendered and every link placeholder was filled. 09 imports a
-  GPX of the first 10-mile loop through the Library tab file picker (asserts the track is
-  drawn by the library layer), 10 matches it and shows What to expect with a tapped note
+  GPX of the first 10-mile loop through the Library tab file picker into an empty temporary
+  library (`QUIETLOOPS_LIBRARY_DIR`; asserts "imported 1" and that the library layer draws
+  it; the entry is deleted after each size, the rider's `data/library` is never used), 10 matches it and shows What to expect with a tapped note
   highlighted (asserts match quality > 0.95).
 - **Review**: a fresh subagent reviewed the build against the brief; its three high-severity
   findings (one-way streets, reversed edge geometry, crossing connectors banned) and five

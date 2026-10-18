@@ -3,6 +3,7 @@
 lat = 40.9944
 lon = -74.3350
 name = "Home (Butler, NJ)"
+timezone = "America/New_York"  # ride dates in the library are local dates (files store UTC)
 
 [area]
 radius_miles = 10.0      # graph build radius around home

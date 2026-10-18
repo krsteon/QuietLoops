@@ -39,13 +39,14 @@ class Settings:
     pbf_file: str
     raw_dir: Path
     derived_dir: Path
-    library_subdir: str  # relative to root, so a Settings copy with another root moves it
+    library_subdir: str  # relative to root (so a Settings copy with another root moves it)
     elevation_source: str
     tile_url: str
     valhalla_url: str
     metric_epsg: int
     loops: dict
     root: Path
+    timezone: str = "UTC"  # home's IANA zone: ride dates are shown as local dates
 
     @property
     def radius_m(self) -> float:
@@ -114,13 +115,17 @@ def load_settings(root: Path | None = None) -> Settings:
         pbf_file=raw["data"]["pbf_file"],
         raw_dir=root / raw["data"]["raw_dir"],
         derived_dir=root / raw["data"]["derived_dir"],
-        library_subdir=raw["data"].get("library_dir", "data/library"),
+        # QUIETLOOPS_LIBRARY_DIR points the library elsewhere (make screenshot uses a temp
+        # folder so captures never read or write the rider's own rides)
+        library_subdir=os.environ.get("QUIETLOOPS_LIBRARY_DIR")
+        or raw["data"].get("library_dir", "data/library"),
         elevation_source=raw["elevation"].get("source", "3dep"),
         tile_url=raw["elevation"]["tile_url"],
         valhalla_url=raw["elevation"].get("valhalla_url", ""),
         metric_epsg=int(raw["crs"]["metric_epsg"]),
         loops=dict(raw.get("loops", {})),
         root=root,
+        timezone=raw["home"].get("timezone", "UTC"),
     )
 
 

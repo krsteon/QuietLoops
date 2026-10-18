@@ -33,9 +33,9 @@ def test_index_and_static(client):
     assert client.get("/static/app.js").status_code == 200
 
 
-def test_config(client):
+def test_config(client, settings):
     c = client.get("/api/config").json()
-    assert c["home"]["lat"] == pytest.approx(40.9944)
+    assert c["home"]["lat"] == pytest.approx(settings.home_lat)
     assert c["edges"] > 1000
 
 
@@ -45,7 +45,8 @@ def test_stress_geojson(client):
     fc = r.json()
     assert fc["type"] == "FeatureCollection" and len(fc["features"]) > 1000
     p = fc["features"][0]["properties"]
-    for key in ("eid", "lts", "mult", "name", "class", "maxspeed", "surface", "grade"):
+    keys = ("eid", "lts", "mult", "name", "class", "maxspeed", "maxspeed_tagged", "surface")
+    for key in (*keys, "grade"):
         assert key in p
 
 
@@ -58,8 +59,9 @@ def test_bans(client):
         assert f["matched_geometry"]["coordinates"]
 
 
-def test_route_and_gpx(client):
-    body = {"points": [[40.9944, -74.3350], [41.0078, -74.3380]], "close_loop": True}
+def test_route_and_gpx(client, settings):
+    home = [settings.home_lat, settings.home_lon]
+    body = {"points": [home, [41.0078, -74.3380]], "close_loop": True}
     r = client.post("/route", json=body)
     assert r.status_code == 200, r.text
     d = r.json()
@@ -100,8 +102,9 @@ def test_edge_info(client, rg):
     assert client.get("/edge/nope").status_code == 404
 
 
-def test_route_and_loops_are_explained(client):
-    body = {"points": [[40.9944, -74.3350], [41.0078, -74.3380]], "close_loop": True}
+def test_route_and_loops_are_explained(client, settings):
+    home = [settings.home_lat, settings.home_lon]
+    body = {"points": [home, [41.0078, -74.3380]], "close_loop": True}
     ex = client.post("/route", json=body).json()["explain"]
     assert ex["summary"] and isinstance(ex["notes"], list)
     for n in ex["notes"]:

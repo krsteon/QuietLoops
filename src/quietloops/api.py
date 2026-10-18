@@ -332,26 +332,34 @@ def browse(
     """Trail/route features intersecting bbox (GeoJSON), optionally simplified for a zoom.
 
     The rider's own library tracks come first (source "library", kind own_ride /
-    saved_route / club_route); they are not subject to the limit."""
+    saved_route / club_route), simplified for the zoom like the trails; they count toward
+    the limit (longest first when there are more), the trail layers get the rest."""
     box_ = _parse_bbox(bbox)
     kinds_, sources_ = _csv(kinds), _csv(sources)
-    mine = _library_features(box_, kinds_, sources_)
+    limit = min(limit, BROWSE_LIMIT_MAX)
+    mine = _library_features(box_, kinds_, sources_, zoom)
+    n_mine = len(mine)
+    if n_mine > limit:
+        mine = sorted(mine, key=lambda f: -f["properties"]["length_m"])[:limit]
     idx = _layer_index()
     if idx is None:
         return {
             "type": "FeatureCollection",
             "features": mine,
-            "total": len(mine),
-            "truncated": False,
+            "total": n_mine,
+            "truncated": n_mine > len(mine),
             "hint": "no trail/route layers yet: run `make layers` (or `make build`)",
         }
-    res = idx.query(box_, kinds_, sources_, min(limit, BROWSE_LIMIT_MAX), zoom)
+    res = idx.query(box_, kinds_, sources_, limit - len(mine), zoom)
     res["features"] = mine + res["features"]
-    res["total"] += len(mine)
+    res["total"] += n_mine
+    res["truncated"] = res["truncated"] or n_mine > len(mine)
     return res
 
 
-def _library_features(box_, kinds: set[str] | None, sources: set[str] | None) -> list[dict]:
+def _library_features(
+    box_, kinds: set[str] | None, sources: set[str] | None, zoom: float | None = None
+) -> list[dict]:
     from .library import KINDS as LIB_KINDS
     from .library import Library
 
@@ -360,7 +368,7 @@ def _library_features(box_, kinds: set[str] | None, sources: set[str] | None) ->
     if kinds is not None and not kinds & set(LIB_KINDS):
         return []
     feats = Library(load_settings()).features_in_bbox(
-        box_, kinds & set(LIB_KINDS) if kinds else None
+        box_, kinds & set(LIB_KINDS) if kinds else None, zoom
     )
     for n, f in enumerate(feats):
         f["id"] = 10_000_000 + n  # numeric feature ids never collide with layer indices
@@ -403,6 +411,7 @@ def browse_sources() -> dict:
             "id": "library",
             "label": "My library",
             "kind": "library",
+            # credits are per track (Ride with GPS items carry their own), shown on its card
             "attribution": None,
             "disclaimer": None,
             "licence": None,
@@ -459,7 +468,7 @@ async def library_import(
     kind: LibKind | None = None,
 ) -> dict:
     """Raw file body (GPX / FIT / TCX / KML / .gz / zip / Strava archive) + ?filename=."""
-    from .library import UnreadableFile
+    from .library import UnreadableFile, short_reason
 
     lib = _library()
     mb = float(lib.icfg.get("max_upload_mb", 60))
@@ -478,7 +487,13 @@ async def library_import(
     try:
         report = await run_in_threadpool(lib.import_bytes, bytes(buf), filename, kind)
     except UnreadableFile as e:
-        raise HTTPException(422, f"{filename}: {e}") from e
+        # plain language for the rider; the parser's detail goes to the server log
+        log.info("import of %s failed: %s", filename, e)
+        raise HTTPException(
+            422,
+            f"{filename} couldn't be imported ({short_reason(e)}). Export it again as a GPX, "
+            "FIT or TCX file (or the whole Strava archive) and import that.",
+        ) from e
     return report.to_dict()
 
 

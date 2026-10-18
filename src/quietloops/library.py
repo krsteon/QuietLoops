@@ -8,12 +8,17 @@ bookmark with an export hint and is never fetched.
 
 Layout:
   data/library/index.json            {"version", "entries": {id: entry}, "bookmarks": {id: ...}}
+  data/library/lines/<id>.json       the entry's geometry (kept out of the index so it stays
+                                     small: every import rewrites it, every pan reads it)
   data/library/originals/<sha256>.<ext>   the file as imported (zip members unpacked)
 
 An entry: id (sha256[:12]), sha256, name, source (gpx|fit|tcx|kml|strava|rwgps), kind
-(own_ride | saved_route | club_route), date, bbox (WGS84), length_m (EPSG:32618), n_points,
-lines (simplified WGS84 [[lon, lat], ...] per track segment), filename, url, activity_type.
-Re-importing the same bytes is a duplicate, not a second entry.
+(own_ride | saved_route | club_route), date (local at home), bbox (WGS84), length_m
+(EPSG:32618), n_points, filename, url, attribution, activity_type; get() adds lines
+(simplified WGS84 [[lon, lat], ...] per track segment).
+Re-importing the same bytes is a duplicate, not a second entry. One import call (a file, a
+zip / Strava archive, a folder) writes index.json once; readers share a parsed copy that is
+reloaded when the file changes.
 """
 
 from __future__ import annotations
@@ -29,14 +34,17 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
+import shapely
 from pyproj import Transformer
-from shapely.geometry import LineString
+from shapely.geometry import LineString, MultiLineString
 
 from .config import Settings, load_secrets, load_yaml_config
 
@@ -45,6 +53,11 @@ log = logging.getLogger(__name__)
 KINDS = ("own_ride", "saved_route", "club_route")
 FILE_FORMATS = ("gpx", "fit", "tcx", "kml")
 _index_lock = threading.Lock()
+# what a corrupt or truncated .gz / zip member / track file raises while being read
+_READ_ERRORS = (OSError, EOFError, zlib.error, zipfile.BadZipFile, ValueError, RuntimeError)
+_cache_lock = threading.Lock()
+_index_cache: dict[str, tuple[tuple, dict]] = {}  # index path -> (stat key, parsed index)
+_simplified: dict[tuple[str, str, int], list] = {}  # (index path, entry id, zoom) -> lines
 
 
 class UnreadableFile(ValueError):
@@ -196,7 +209,7 @@ def parse_kml_bytes(data: bytes) -> Parsed:
 
     try:
         k = parse_kml(data.lstrip(b"\xef\xbb\xbf \t\r\n"))
-    except ET.ParseError as e:
+    except (ET.ParseError, ValueError) as e:  # ValueError: coordinates that are not numbers
         raise UnreadableFile(f"not a readable KML file: {e}") from e
     return Parsed("kml", k["lines"], name=k["name"])
 
@@ -233,27 +246,51 @@ PARSERS: dict[str, Callable[[bytes], Parsed]] = {
 
 
 def _gunzip(data: bytes, max_bytes: int) -> bytes:
-    with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
-        out = f.read(max_bytes + 1)
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+            out = f.read(max_bytes + 1)
+    except _READ_ERRORS as e:  # truncated / corrupt (BadGzipFile, EOFError, zlib.error)
+        raise UnreadableFile(f"not a readable .gz file: {type(e).__name__} {e}") from e
     if len(out) > max_bytes:
         raise UnreadableFile(f"decompressed file is larger than {max_bytes // 2**20} MB")
     return out
 
 
-def _parse_rwgps(obj: dict, what: str) -> Parsed:
+def _parse_rwgps(obj: dict, what: str, fields: dict) -> Parsed:
+    """A Ride with GPS route / trip object; field names from config/library.yaml."""
+    lon, lat = fields["lon"], fields["lat"]
     pts = [
-        (float(p["x"]), float(p["y"]))
-        for p in obj.get("track_points") or []
-        if p.get("x") is not None and p.get("y") is not None
+        (float(p[lon]), float(p[lat]))
+        for p in obj.get(fields["points"]) or []
+        if p.get(lon) is not None and p.get(lat) is not None
     ]
-    when = obj.get("departed_at") or obj.get("created_at")
+    when = next((obj[k] for k in fields["time"] if obj.get(k)), None)
     return Parsed(
         "rwgps",
         [pts] if pts else [],
-        name=obj.get("name"),
+        name=obj.get(fields["name"]),
         time=when,
         kind_hint="activity" if what == "trips" else "course",
     )
+
+
+def local_date(iso: str | None, tz: str) -> str | None:
+    """The calendar date at home of an ISO time (UTC when it has no offset): an evening ride
+    in New Jersey is stored as the next day in UTC."""
+    if not iso:
+        return None
+    try:
+        t = datetime.fromisoformat(iso.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return iso[:10] or None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=UTC)
+    try:
+        zone = ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        log.warning("unknown time zone %r in settings; ride dates are UTC", tz)
+        zone = UTC
+    return t.astimezone(zone).date().isoformat()
 
 
 # ---------- geometry ----------
@@ -318,6 +355,7 @@ class Library:
         self.icfg = self.cfg.get("import", {})
         self.dir = settings.library_dir
         self.index_path = self.dir / "index.json"
+        self.lines_dir = self.dir / "lines"
         self.originals = self.dir / "originals"
         self.to_m = Transformer.from_crs(
             "EPSG:4326", f"EPSG:{settings.metric_epsg}", always_xy=True
@@ -328,6 +366,7 @@ class Library:
 
     # ---- index ----
     def _load(self) -> dict:
+        """A fresh copy of index.json, for a writer that changes it and then _save()s."""
         if not self.index_path.exists():
             return {"version": 1, "entries": {}, "bookmarks": {}}
         with open(self.index_path, encoding="utf-8") as f:
@@ -336,23 +375,64 @@ class Library:
         idx.setdefault("bookmarks", {})
         return idx
 
+    def _read(self) -> dict:
+        """The parsed index shared by readers (lists, /browse on every pan), reloaded only
+        when index.json changes. Callers must not modify it."""
+        key_path = str(self.index_path)
+        try:
+            st = self.index_path.stat()
+        except FileNotFoundError:
+            return {"version": 1, "entries": {}, "bookmarks": {}}
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with _cache_lock:
+            hit = _index_cache.get(key_path)
+            if hit and hit[0] == key:
+                return hit[1]
+        idx = self._load()
+        with _cache_lock:
+            _index_cache[key_path] = (key, idx)
+            for k in [k for k in _simplified if k[0] == key_path]:
+                del _simplified[k]
+        return idx
+
     def _save(self, idx: dict) -> None:
+        """index.json without geometry; new entries' lines (and those of an index written by
+        an older version, which kept them inline) go to lines/<id>.json first."""
         self.dir.mkdir(parents=True, exist_ok=True)
+        for e in idx["entries"].values():
+            if "lines" in e:
+                self.lines_dir.mkdir(parents=True, exist_ok=True)
+                (self.lines_dir / f"{e['id']}.json").write_text(
+                    json.dumps(e["lines"], separators=(",", ":")), encoding="utf-8"
+                )
+        out = {**idx, "entries": {k: summary_of(e) for k, e in idx["entries"].items()}}
         tmp = self.index_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(idx, separators=(",", ":")), encoding="utf-8")
+        tmp.write_text(json.dumps(out, separators=(",", ":")), encoding="utf-8")
         tmp.replace(self.index_path)
+
+    def _lines(self, entry: dict) -> list:
+        if "lines" in entry:
+            return entry["lines"]
+        path = self.lines_dir / f"{entry['id']}.json"
+        if not path.exists():
+            log.warning("library entry %s has no geometry file %s", entry["id"], path)
+            return []
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
 
     def entries(self) -> list[dict]:
         """Entries without geometry, newest ride / import first."""
-        idx = self._load()
+        idx = self._read()
         rows = [summary_of(e) for e in idx["entries"].values()]
         return sorted(rows, key=lambda e: (e.get("date") or "", e["imported_at"]), reverse=True)
 
     def bookmarks(self) -> list[dict]:
-        return sorted(self._load()["bookmarks"].values(), key=lambda b: b["added_at"], reverse=True)
+        return sorted(self._read()["bookmarks"].values(), key=lambda b: b["added_at"], reverse=True)
 
     def get(self, entry_id: str) -> dict | None:
-        return self._load()["entries"].get(entry_id)
+        """The entry with its geometry ("lines")."""
+        e = self._read()["entries"].get(entry_id)
+        return None if e is None else {**e, "lines": self._lines(e)}
 
     def delete(self, entry_id: str) -> bool:
         with _index_lock:
@@ -365,9 +445,12 @@ class Library:
             if entry is None:
                 return False
             self._save(idx)
-        orig = self.originals / f"{entry['sha256']}.{entry['ext']}"
-        if orig.exists():
-            orig.unlink()
+        for path in (
+            self.originals / f"{entry['sha256']}.{entry['ext']}",
+            self.lines_dir / f"{entry_id}.json",
+        ):
+            if path.exists():
+                path.unlink()
         return True
 
     # ---- import ----
@@ -378,37 +461,70 @@ class Library:
         kind: str | None = None,
         extra: dict | None = None,
     ) -> ImportReport:
-        """One uploaded / read file: a track file, a .gz of one, or a zip (Strava or plain)."""
+        """One uploaded / read file: a track file, a .gz of one, or a zip (Strava or plain).
+        index.json is written once at the end (also when an error stops the import)."""
         if kind is not None and kind not in KINDS:
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
         report = ImportReport()
-        fmt = sniff(data, filename)
-        max_member = int(float(self.icfg.get("max_member_mb", 80)) * 2**20)
-        if fmt == "zip":
-            self._import_zip(data, filename, kind, report, max_member)
-            return report
-        if fmt == "gz":
-            inner = filename[:-3] if filename.lower().endswith(".gz") else filename
-            return self.import_bytes(_gunzip(data, max_member), inner, kind, extra)
-        parsed = PARSERS[fmt](data)
-        self._add(parsed, data, fmt, filename, kind, extra or {}, report)
+        with _index_lock:
+            idx = self._load()
+            try:
+                self._import(data, filename, kind, extra or {}, report, idx)
+            finally:
+                if report.imported:
+                    self._save(idx)
         return report
 
     def import_path(self, path: Path, kind: str | None = None) -> ImportReport:
         """A file (track, .gz, zip / Strava archive) or a folder of them (recursive)."""
+        if kind is not None and kind not in KINDS:
+            raise ValueError(f"kind must be one of {', '.join(KINDS)}")
         report = ImportReport()
         files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
-        for p in files:
-            if p.name.startswith("."):
-                continue
+        with _index_lock:
+            idx = self._load()
             try:
-                report.merge(self.import_bytes(p.read_bytes(), p.name, kind))
-            except UnreadableFile as e:
-                report.skipped.append({"name": p.name, "reason": _short(e)})
+                for p in files:
+                    if p.name.startswith("."):
+                        continue
+                    try:
+                        self._import(p.read_bytes(), p.name, kind, {}, report, idx)
+                    except UnreadableFile as e:
+                        report.skipped.append({"name": p.name, "reason": short_reason(e)})
+            finally:
+                if report.imported:
+                    self._save(idx)
         return report
 
+    def _import(
+        self,
+        data: bytes,
+        filename: str,
+        kind: str | None,
+        extra: dict,
+        report: ImportReport,
+        idx: dict,
+    ) -> None:
+        fmt = sniff(data, filename)
+        max_member = int(float(self.icfg.get("max_member_mb", 80)) * 2**20)
+        if fmt == "zip":
+            self._import_zip(data, filename, kind, report, max_member, idx)
+            return
+        if fmt == "gz":
+            inner = filename[:-3] if filename.lower().endswith(".gz") else filename
+            self._import(_gunzip(data, max_member), inner, kind, extra, report, idx)
+            return
+        parsed = PARSERS[fmt](data)
+        self._add(parsed, data, fmt, filename, kind, extra, report, idx)
+
     def _import_zip(
-        self, data: bytes, filename: str, kind: str | None, report: ImportReport, max_member: int
+        self,
+        data: bytes,
+        filename: str,
+        kind: str | None,
+        report: ImportReport,
+        max_member: int,
+        idx: dict,
     ) -> None:
         try:
             zf = zipfile.ZipFile(io.BytesIO(data))
@@ -418,8 +534,11 @@ class Library:
         csv_name = next((n for n in names if n.rsplit("/", 1)[-1] == "activities.csv"), None)
 
         def read(name: str) -> bytes:
-            with zf.open(name) as f:
-                out = f.read(max_member + 1)
+            try:
+                with zf.open(name) as f:
+                    out = f.read(max_member + 1)
+            except _READ_ERRORS as e:  # a corrupt member (bad CRC, zlib.error, encrypted)
+                raise UnreadableFile(f"not a readable zip member: {type(e).__name__} {e}") from e
             if len(out) > max_member:
                 raise UnreadableFile(f"larger than {max_member // 2**20} MB")
             if name.lower().endswith(".gz"):
@@ -433,20 +552,22 @@ class Library:
                 if inner.lower().rsplit(".", 1)[-1] not in FILE_FORMATS:
                     continue
                 try:
-                    report.merge(self.import_bytes(read(name), inner, kind))
+                    self._import(read(name), inner, kind, {}, report, idx)
                 except UnreadableFile as e:
-                    report.skipped.append({"name": base, "reason": _short(e)})
+                    report.skipped.append({"name": base, "reason": short_reason(e)})
             return
 
         # Strava archive: activities.csv names each activity's file and type
+        sc = self.cfg["strava"]
+        col = sc["columns"]
         prefix = csv_name[: -len("activities.csv")]
         cycling = {_norm_type(t) for t in self.icfg.get("strava_cycling_types", [])}
         rows = list(csv.DictReader(io.StringIO(read(csv_name).decode("utf-8-sig", "replace"))))
         members = set(names)
         for row in rows:
-            title = (row.get("Activity Name") or row.get("Activity ID") or "activity").strip()
-            atype = (row.get("Activity Type") or "").strip()
-            fname = (row.get("Filename") or "").strip()
+            title = (row.get(col["name"]) or row.get(col["id"]) or "activity").strip()
+            atype = (row.get(col["type"]) or "").strip()
+            fname = (row.get(col["file"]) or "").strip()
             if _norm_type(atype) not in cycling:
                 report.skipped.append(
                     {"name": title, "reason": f"not a cycling activity ({atype or 'no type'})"}
@@ -463,18 +584,21 @@ class Library:
             inner = inner[:-3] if inner.lower().endswith(".gz") else inner
             try:
                 raw = read(member)
-                parsed = PARSERS[sniff(raw, inner)](raw)
+                fmt = sniff(raw, inner)
+                if fmt not in PARSERS:  # e.g. a zip inside the archive
+                    raise UnreadableFile(f"not a GPX, FIT, TCX or KML file ({fmt})")
+                parsed = PARSERS[fmt](raw)
             except UnreadableFile as e:
-                report.skipped.append({"name": title, "reason": _short(e)})
+                report.skipped.append({"name": title, "reason": short_reason(e)})
                 continue
             parsed.name = title or parsed.name
-            parsed.time = parsed.time or _strava_date(row.get("Activity Date"))
+            parsed.time = parsed.time or _strava_date(row.get(col["date"]), sc["date_formats"])
             parsed.activity_type = atype
-            aid = (row.get("Activity ID") or "").strip()
+            aid = (row.get(col["id"]) or "").strip()
             extra = {"source": "strava"}
             if aid:  # a link back to the activity, never fetched
-                extra["url"] = f"https://www.strava.com/activities/{aid}"
-            self._add(parsed, raw, parsed.fmt, inner, kind or "own_ride", extra, report)
+                extra["url"] = sc["activity_url"].format(id=aid)
+            self._add(parsed, raw, parsed.fmt, inner, kind or "own_ride", extra, report, idx)
 
     def _add(
         self,
@@ -485,7 +609,9 @@ class Library:
         kind: str | None,
         extra: dict,
         report: ImportReport,
+        idx: dict,
     ) -> None:
+        """Add one parsed track to idx (the caller holds _index_lock and saves idx)."""
         name = parsed.name or Path(filename).stem or "imported route"
         jump = float(self.icfg.get("split_jump_m", 300))
         min_pts = int(self.icfg.get("min_points", 2))
@@ -500,59 +626,55 @@ class Library:
             return
         sha = hashlib.sha256(original).hexdigest()
         url = extra.get("url")
-        with _index_lock:
-            idx = self._load()
-            dup = idx["entries"].get(sha[:12])
-            if dup is None and url and extra.get("source") == "rwgps":
-                dup = next((e for e in idx["entries"].values() if e.get("url") == url), None)
-            if dup is not None:
-                report.duplicates.append(dup)
-                return
-            tol = float(self.icfg.get("simplify_m", 3))
-            length = 0.0
-            stored = []
-            for line in lines:
-                a = np.asarray(line, dtype=float)
-                x, y = self.to_m.transform(a[:, 0], a[:, 1])
-                lm = LineString(np.c_[x, y])
-                length += lm.length
-                s = np.asarray(lm.simplify(tol).coords)
-                lon, lat = self.to_wgs.transform(s[:, 0], s[:, 1])
-                stored.append(
-                    [
-                        [round(float(a), 6), round(float(b), 6)]
-                        for a, b in zip(lon, lat, strict=True)
-                    ]
-                )
-            allpts = np.concatenate([np.asarray(s) for s in stored])
-            default_kinds = self.icfg.get("default_kinds", {})
-            entry = {
-                "id": sha[:12],
-                "sha256": sha,
-                "ext": ext,
-                "name": str(name)[:200],
-                "source": extra.get("source", parsed.fmt),
-                "kind": kind or default_kinds.get(parsed.kind_hint, "saved_route"),
-                "date": (parsed.time or "")[:10] or None,
-                "started_at": parsed.time,
-                "activity_type": parsed.activity_type,
-                "filename": filename,
-                "url": url,
-                "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "bbox": [
-                    round(float(allpts[:, 0].min()), 6),
-                    round(float(allpts[:, 1].min()), 6),
-                    round(float(allpts[:, 0].max()), 6),
-                    round(float(allpts[:, 1].max()), 6),
-                ],
-                "length_m": round(length, 1),
-                "n_points": int(sum(len(line) for line in lines)),
-                "lines": stored,
-            }
-            self.originals.mkdir(parents=True, exist_ok=True)
-            (self.originals / f"{sha}.{ext}").write_bytes(original)
-            idx["entries"][entry["id"]] = entry
-            self._save(idx)
+        dup = idx["entries"].get(sha[:12])
+        if dup is None and url and extra.get("source") == "rwgps":
+            dup = next((e for e in idx["entries"].values() if e.get("url") == url), None)
+        if dup is not None:
+            report.duplicates.append(dup)
+            return
+        tol = float(self.icfg.get("simplify_m", 3))
+        length = 0.0
+        stored = []
+        for line in lines:
+            a = np.asarray(line, dtype=float)
+            x, y = self.to_m.transform(a[:, 0], a[:, 1])
+            lm = LineString(np.c_[x, y])
+            length += lm.length
+            s = np.asarray(lm.simplify(tol).coords)
+            lon, lat = self.to_wgs.transform(s[:, 0], s[:, 1])
+            stored.append(
+                [[round(float(a), 6), round(float(b), 6)] for a, b in zip(lon, lat, strict=True)]
+            )
+        allpts = np.concatenate([np.asarray(s) for s in stored])
+        default_kinds = self.icfg.get("default_kinds", {})
+        entry = {
+            "id": sha[:12],
+            "sha256": sha,
+            "ext": ext,
+            "name": str(name)[:200],
+            "source": extra.get("source", parsed.fmt),
+            "kind": kind or default_kinds.get(parsed.kind_hint, "saved_route"),
+            # files store UTC; the date is the day at home (settings [home].timezone)
+            "date": local_date(parsed.time, self.settings.timezone),
+            "started_at": parsed.time,
+            "activity_type": parsed.activity_type,
+            "filename": filename,
+            "url": url,
+            "attribution": extra.get("attribution"),
+            "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "bbox": [
+                round(float(allpts[:, 0].min()), 6),
+                round(float(allpts[:, 1].min()), 6),
+                round(float(allpts[:, 0].max()), 6),
+                round(float(allpts[:, 1].max()), 6),
+            ],
+            "length_m": round(length, 1),
+            "n_points": int(sum(len(line) for line in lines)),
+            "lines": stored,
+        }
+        self.originals.mkdir(parents=True, exist_ok=True)
+        (self.originals / f"{sha}.{ext}").write_bytes(original)
+        idx["entries"][entry["id"]] = entry
         report.imported.append(entry)
 
     # ---- links ----
@@ -586,10 +708,8 @@ class Library:
         url = url.strip()
         if not re.match(r"^https?://", url, re.I):
             raise ValueError("paste a full link starting with https://")
-        rw = self.cfg.get("rwgps", {})
-        m = re.search(
-            rw.get("link_pattern", r"ridewithgps\.com/(routes|trips|collections)/(\d+)"), url
-        )
+        rw = self.cfg["rwgps"]
+        m = re.search(rw["link_pattern"], url)
         if m:
             secrets = load_secrets(self.settings.root) if secrets is None else secrets
             creds = secrets.get("ridewithgps") or {}
@@ -623,35 +743,51 @@ class Library:
         fetch_json: Callable[[str, dict, dict], dict],
         creds: dict,
     ) -> dict:
-        rw = self.cfg.get("rwgps", {})
-        base = rw.get("base_url", "https://ridewithgps.com/api/v1").rstrip("/")
+        rw = self.cfg["rwgps"]
+        base = rw["base_url"].rstrip("/")
+        keys, fields = rw["response_keys"], rw["fields"]
         headers = {"x-rwgps-api-key": creds["api_key"], "x-rwgps-auth-token": creds["auth_token"]}
         params = {"privacy_code": privacy} if privacy else {}
         defaults = self.icfg.get("default_kinds", {})
         report = ImportReport()
 
         def one(kind_of: str, item_id: str, item_kind: str | None) -> None:
+            item_url = rw["item_url"].format(what=kind_of, id=item_id)
+            # already in the library: no second request (and no credentials sent again)
+            entries = self._read()["entries"].values()
+            known = next((e for e in entries if e.get("url") == item_url), None)
+            if known is not None:
+                report.duplicates.append(known)
+                return
             data = fetch_json(f"{base}/{kind_of}/{item_id}.json", headers, params)
-            obj = data.get("route" if kind_of == "routes" else "trip") or {}
-            parsed = _parse_rwgps(obj, kind_of)
+            obj = data.get(keys[kind_of]) or {}
+            parsed = _parse_rwgps(obj, kind_of, fields)
             original = json.dumps(obj, sort_keys=True).encode("utf-8")
-            item_url = f"https://ridewithgps.com/{kind_of}/{item_id}"
             if not item_kind:
                 item_kind = defaults.get(f"rwgps_{kind_of[:-1]}")
-            self._add(
-                parsed,
-                original,
-                "json",
-                f"rwgps-{kind_of[:-1]}-{item_id}.json",
-                item_kind,
-                {"source": "rwgps", "url": item_url},
-                report,
+            credit = rw["attribution"].format(
+                what=kind_of[:-1].capitalize(), user_id=obj.get(fields["user_id"]) or "?"
             )
+            extra = {"source": "rwgps", "url": item_url, "attribution": credit}
+            with _index_lock:
+                idx = self._load()
+                self._add(
+                    parsed,
+                    original,
+                    "json",
+                    f"rwgps-{kind_of[:-1]}-{item_id}.json",
+                    item_kind,
+                    extra,
+                    report,
+                    idx,
+                )
+                if report.imported and report.imported[-1].get("url") == item_url:
+                    self._save(idx)
 
         try:
             if what == "collections":
                 data = fetch_json(f"{base}/collections/{rid}.json", headers, params)
-                coll = data.get("collection") or {}
+                coll = data.get(keys["collections"]) or {}
                 items = [("routes", r["id"]) for r in coll.get("routes") or []]
                 items += [("trips", t["id"]) for t in coll.get("trips") or []]
                 cap = int(rw.get("max_collection_items", 50))
@@ -669,21 +805,36 @@ class Library:
 
     # ---- browse ----
     def features_in_bbox(
-        self, bbox: tuple[float, float, float, float], kinds: set[str] | None = None
+        self,
+        bbox: tuple[float, float, float, float],
+        kinds: set[str] | None = None,
+        zoom: float | None = None,
     ) -> list[dict]:
-        """GeoJSON features for /browse: library tracks whose bbox meets the view."""
+        """GeoJSON features for /browse: library tracks whose bbox meets the view. With a zoom
+        they are simplified to half a screen pixel (like the trail layers; cached per whole
+        zoom level) and clipped to the view plus a margin, so a zoomed-in pan over many long
+        rides sends only what is on screen."""
         x0, y0, x1, y1 = bbox
+        z = int(zoom) if zoom is not None else None
+        mx, my = (x1 - x0) * 0.25, (y1 - y0) * 0.25
         out = []
-        for e in self._load()["entries"].values():
+        for e in self._read()["entries"].values():
             if kinds and e["kind"] not in kinds:
                 continue
             bx0, by0, bx1, by1 = e["bbox"]
             if bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1:
                 continue
+            lines = self._lines_at(e, z)
+            clip = (x0 - mx, y0 - my, x1 + mx, y1 + my)
+            inside = bx0 >= clip[0] and by0 >= clip[1] and bx1 <= clip[2] and by1 <= clip[3]
+            if z is not None and not inside:
+                lines = _clip(lines, clip)
+                if not lines:
+                    continue
             out.append(
                 {
                     "type": "Feature",
-                    "geometry": {"type": "MultiLineString", "coordinates": e["lines"]},
+                    "geometry": {"type": "MultiLineString", "coordinates": lines},
                     "properties": {
                         "id": f"library:{e['id']}",
                         "library_id": e["id"],
@@ -693,10 +844,43 @@ class Library:
                         "name": e["name"],
                         "date": e.get("date"),
                         "length_m": e["length_m"],
+                        "url": e.get("url"),
+                        "attribution": e.get("attribution"),
                     },
                 }
             )
         return out
+
+    def _lines_at(self, entry: dict, zoom: int | None) -> list:
+        if zoom is None:
+            return self._lines(entry)
+        key = (str(self.index_path), entry["id"], zoom)
+        with _cache_lock:
+            hit = _simplified.get(key)
+        if hit is not None:
+            return hit
+        tol = 360.0 / (512.0 * 2.0**zoom)  # half a 256-px screen pixel, in degrees
+        full = self._lines(entry)
+        lines = []
+        for line in full:
+            s = LineString(line).simplify(tol, preserve_topology=False)
+            if not s.is_empty and len(s.coords) >= 2:
+                lines.append([[round(x, 6), round(y, 6)] for x, y in s.coords])
+        lines = lines or full
+        with _cache_lock:
+            _simplified[key] = lines
+        return lines
+
+
+def _clip(lines: list, box: tuple[float, float, float, float]) -> list:
+    """[[lon, lat], ...] lines cut to a rectangle (pieces outside it dropped)."""
+    g = shapely.clip_by_rect(MultiLineString(lines), *box)
+    parts = getattr(g, "geoms", [g])
+    return [
+        [[round(x, 6), round(y, 6)] for x, y in part.coords]
+        for part in parts
+        if part.geom_type == "LineString" and not part.is_empty and len(part.coords) >= 2
+    ]
 
 
 class ConnectorError(RuntimeError):
@@ -725,11 +909,11 @@ def _norm_type(t: str) -> str:
     return re.sub(r"[\s_-]+", "", (t or "").lower())
 
 
-def _strava_date(s: str | None) -> str | None:
+def _strava_date(s: str | None, formats: list[str]) -> str | None:
     """activities.csv dates look like 'Jun 3, 2023, 10:15:00 PM' (UTC)."""
     if not s:
         return None
-    for fmt in ("%b %d, %Y, %I:%M:%S %p", "%Y-%m-%d %H:%M:%S"):
+    for fmt in formats:
         try:
             return datetime.strptime(s.strip(), fmt).isoformat()
         except ValueError:
@@ -737,5 +921,6 @@ def _strava_date(s: str | None) -> str | None:
     return None
 
 
-def _short(e: Exception) -> str:
+def short_reason(e: Exception) -> str:
+    """The first clause of a long error message (a parser detail is too much for the rider)."""
     return str(e).split(":")[0] if len(str(e)) > 60 else str(e)

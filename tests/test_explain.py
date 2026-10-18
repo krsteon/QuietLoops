@@ -51,7 +51,8 @@ def test_notes_grouping_and_markers(line):
     # under min_length_m; Banned Pike is busy too (LTS 4, 4 lanes)
     assert [n["text"].split(": ", 1)[1] for n in busy] == [
         "0.4 mi on Main Street (LTS 3, 35 mph)",
-        "0.2 mi on Banned Pike (LTS 4, 25 mph, 4 lanes)",
+        # no maxspeed on the edge: the class default is not presented as a posted limit
+        "0.2 mi on Banned Pike (LTS 4, ~25 mph assumed for a residential road, 4 lanes)",
     ]
     main = busy[0]
     assert main["from_m"] == pytest.approx(starts[1], abs=0.5)

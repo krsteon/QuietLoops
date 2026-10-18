@@ -13,9 +13,10 @@ def test_home_bbox_needs_two_tiles():
 
 
 def test_bbox_around_is_symmetric():
-    minx, miny, maxx, maxy = bbox_around(40.9944, -74.3350, 10)
-    assert abs((maxx + minx) / 2 - (-74.3350)) < 1e-9
-    assert abs((maxy + miny) / 2 - 40.9944) < 1e-9
+    s = load_settings()
+    minx, miny, maxx, maxy = bbox_around(s.home_lat, s.home_lon, 10)
+    assert abs((maxx + minx) / 2 - s.home_lon) < 1e-9
+    assert abs((maxy + miny) / 2 - s.home_lat) < 1e-9
     assert 0.28 < maxy - miny < 0.30  # 20 miles of latitude ~ 0.289 deg
 
 

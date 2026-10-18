@@ -30,9 +30,10 @@ def rg(graph, settings):
 def make_line_graph(settings, specs: list[dict], crossings: dict[int, dict] | None = None):
     """A RoutingGraph for one straight road running east from home, one edge per spec (both
     directions). Spec keys (all optional): length_m (200), name, ref, lts (1), highway,
-    maxspeed (25), lanes (2), unpaved, surface, banned, rise_m (elevation change over the
-    edge). crossings = {node position: {"name", "ref"}} adds a major road (trunk, not
-    routable) crossing the line at that node. Node ids are 1..n+1 from west to east."""
+    maxspeed (25; a posted limit only when given), lanes (2), unpaved, surface, banned, rise_m
+    (elevation change over the edge). crossings = {node position: {"name", "ref"}} adds a
+    major road (trunk, not routable) crossing the line at that node. Node ids are 1..n+1 from
+    west to east."""
     import math
 
     import networkx as nx
@@ -72,6 +73,8 @@ def make_line_graph(settings, specs: list[dict], crossings: dict[int, dict] | No
             unpaved=bool(spec.get("unpaved")),
             surface=spec.get("surface"),
             maxspeed_mph=spec.get("maxspeed", 25),
+            # a spec that sets maxspeed has a posted limit; otherwise 25 is a class default
+            maxspeed_tagged=spec.get("maxspeed_tagged", "maxspeed" in spec),
             lanes_n=spec.get("lanes", 2),
             name=spec.get("name"),
             ref=spec.get("ref"),

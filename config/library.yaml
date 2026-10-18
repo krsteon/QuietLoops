@@ -30,6 +30,20 @@ import:
     rwgps_trip: own_ride
     rwgps_collection: club_route
 
+# The Strava "Download your account" archive: activities.csv columns and date formats
+# (dates in the CSV are UTC), and the activity link stored with each ride (never fetched).
+strava:
+  columns:
+    id: Activity ID
+    date: Activity Date
+    name: Activity Name
+    type: Activity Type
+    file: Filename
+  date_formats:
+    - "%b %d, %Y, %I:%M:%S %p"   # Jun 3, 2023, 10:15:00 PM
+    - "%Y-%m-%d %H:%M:%S"
+  activity_url: "https://www.strava.com/activities/{id}"
+
 match:
   densify_m: 10              # track resampling before matching
   match_radius_m: 25         # a track point this close to the matched roads counts as matched
@@ -51,6 +65,18 @@ match:
 rwgps:
   base_url: "https://ridewithgps.com/api/v1"
   link_pattern: 'ridewithgps\.com/(routes|trips|collections)/(\d+)'
+  item_url: "https://ridewithgps.com/{what}/{id}"   # stored with the entry (dedupe + credit)
+  # response JSON: the object key per item type, and the fields read from it
+  response_keys: {routes: route, trips: trip, collections: collection}
+  fields:
+    points: track_points
+    lon: x
+    lat: y
+    name: name
+    time: [departed_at, created_at]   # first one present
+    user_id: user_id
+  # credit shown on the library card for Ride with GPS items ({what}: route / trip)
+  attribution: "{what} on Ride with GPS by user #{user_id}"
   max_collection_items: 50
   timeout_s: 30
   user_agent: "QuietLoops personal route planner (single rider)"
