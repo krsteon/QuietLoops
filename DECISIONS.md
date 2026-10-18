@@ -268,3 +268,6 @@ Review fixes for the route library / explain round:
     temp folder, asserts a real import (`imported [1-9]`), and deletes the entry after each
     screen size so both sizes import fresh. The entries that earlier runs wrote into
     `data/library` (generated loops only, no real rides) were left in place.
+49. **`src/quietloops.egg-info/` is no longer tracked**: it is written by `pip install -e .`
+    (PKG-INFO, SOURCES.txt...) and was committed by mistake, so every reinstall showed up as a
+    change. `git rm --cached` plus `*.egg-info/` in .gitignore; the files stay on disk.

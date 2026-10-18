@@ -9,3 +9,4 @@ node_modules/
 # personal ride history and optional connector credentials never go into git
 data/library/
 config/secrets.toml
+*.egg-info/

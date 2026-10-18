@@ -1,7 +1,0 @@
-pyproject.toml
-src/quietloops.egg-info/PKG-INFO
-src/quietloops.egg-info/SOURCES.txt
-src/quietloops.egg-info/dependency_links.txt
-src/quietloops.egg-info/entry_points.txt
-src/quietloops.egg-info/requires.txt
-src/quietloops.egg-info/top_level.txt
