@@ -162,7 +162,8 @@
   .trail-card .conflict { color: #8a4b00; }
 
   @media (max-width: 899px) {
-    #legend { top: 50px; left: 10px; right: auto; padding: 4px 8px; font-size: 11px; }
+    /* clear of the zoom / locate / open-in buttons in the top-right corner (wraps instead) */
+    #legend { top: 50px; left: 10px; right: auto; max-width: calc(100% - 70px); padding: 4px 8px; font-size: 11px; }
     #legend span { margin-right: 6px; }
     /* map credits (and any bottom control) above the bottom sheet, not under it */
     .maplibregl-ctrl-bottom-right, .maplibregl-ctrl-bottom-left { bottom: var(--sheet-h); transition: bottom .2s ease; }

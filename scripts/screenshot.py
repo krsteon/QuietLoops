@@ -250,6 +250,23 @@ def run_browse(page: Page, label: str) -> None:
         " && r.bottom <= bottom + 1, r: [r.left, r.top, r.right, r.bottom]}; })()"
     )
     assert fit["ok"], f"trail card clipped: {fit}"
+    # the card's own close (x) is not hidden under a map button (zoom / locate / open-in)
+    close_hit = page.evaluate(
+        "(() => { const b = document.querySelector('.maplibregl-popup-close-button');"
+        " const r = b.getBoundingClientRect();"
+        " const e = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);"
+        " return {ok: !!e && (e === b || b.contains(e)), r: [r.left, r.top, r.right, r.bottom],"
+        " hit: e && (e.className || e.tagName)}; })()"
+    )
+    assert close_hit["ok"], f"the trail card's close button is covered: {close_hit}"
+    # the map legend (with its "trails" key) stays clear of the top-right map buttons
+    legend = page.evaluate(
+        "(() => { const l = document.getElementById('legend').getBoundingClientRect();"
+        " const b = document.querySelector('.maplibregl-ctrl-top-right').getBoundingClientRect();"
+        " return {ok: l.right <= b.left || l.bottom <= b.top || l.top >= b.bottom,"
+        " l: [l.left, l.top, l.right, l.bottom], b: [b.left, b.top, b.right, b.bottom]}; })()"
+    )
+    assert legend["ok"], f"the legend runs under the map buttons: {legend}"
     card = page.inner_text(".trail-card")
     print(f"{label}: tapped trail {hit['name']!r}; card: {card.splitlines()[0]!r}")
     page.click(".trail-card button.plan-loop")
@@ -305,6 +322,16 @@ def run_browse(page: Page, label: str) -> None:
         " m.jumpTo({center: [c.lng, c.lat], zoom: z}); return b; })()"
     )
     assert -180 <= bb[0] < bb[2] <= 180, bb
+    # a low-zoom view (on a world copy) that crosses the antimeridian asks for every longitude
+    world = page.evaluate(
+        "(() => { const m = window.quietloops.map, c = m.getCenter(), z = m.getZoom();"
+        " m.jumpTo({center: [0, 20], zoom: 2}); const w = m.getBounds().getEast()"
+        " - m.getBounds().getWest();"
+        " m.jumpTo({center: [720 + 180 - w / 4, 20], zoom: 2});"
+        " const b = window.quietloops.viewBbox();"
+        " m.jumpTo({center: [c.lng, c.lat], zoom: z}); return b; })()"
+    )
+    assert world[0] == -180 and world[2] == 180, world
     # attribution: full line on desktop; on a phone above the bottom sheet
     att = page.evaluate(
         "(() => { const a = document.querySelector('.maplibregl-ctrl-attrib');"

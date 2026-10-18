@@ -834,12 +834,15 @@
 
   // the view as [W, S, E, N] in -180..180: after panning across the antimeridian MapLibre
   // reports longitudes of a world copy (e.g. 285 for -75); shift the box by whole turns so
-  // its centre is the wrapped centre, then clamp (a view wider than the world clamps to it)
+  // its centre is the wrapped centre. A view that still crosses the antimeridian (or is
+  // wider than the world) asks for every longitude rather than dropping the far side.
   function viewBbox() {
     const bb = map.getBounds(), c = map.getCenter();
     const shift = c.lng - c.wrap().lng;
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-    return [clamp(bb.getWest() - shift, -180, 180), clamp(bb.getSouth(), -90, 90), clamp(bb.getEast() - shift, -180, 180), clamp(bb.getNorth(), -90, 90)];
+    let w = bb.getWest() - shift, e = bb.getEast() - shift;
+    if (w < -180 || e > 180) { w = -180; e = 180; }
+    return [w, clamp(bb.getSouth(), -90, 90), e, clamp(bb.getNorth(), -90, 90)];
   }
 
   async function loadBrowse() {
@@ -913,10 +916,18 @@
     const ctlTop = ctl && ctl.childElementCount ? ctl.getBoundingClientRect().top : Infinity;
     const bottom = window.innerWidth < 900 ? Math.min(m.bottom, $("panel").getBoundingClientRect().top, ctlTop) - 8 : m.bottom - pad;
     let dx = 0, dy = 0;
-    if (r.width > m.width - 2 * pad || r.left < m.left + pad) dx = r.left - (m.left + pad);
-    else if (r.right > m.right - pad) dx = r.right - (m.right - pad);
     if (r.top < m.top + pad) dy = r.top - (m.top + pad);
     else if (r.bottom > bottom) dy = Math.min(r.bottom - bottom, r.top - (m.top + pad));
+    // the top-right map buttons (zoom, locate, open-in) sit above the card: where the card
+    // ends up beside them (after the vertical pan), keep it, and its own close (x) button,
+    // left of them
+    const btns = map.getContainer().querySelector(".maplibregl-ctrl-top-right");
+    const b = btns && btns.childElementCount ? btns.getBoundingClientRect() : null;
+    const top = r.top - dy, bot = r.bottom - dy;
+    const under = b && top < b.bottom + pad && bot > b.top - pad && b.left - pad - r.width >= m.left + pad;
+    const right = under ? b.left - pad : m.right - pad;
+    if (r.width > m.width - 2 * pad || r.left < m.left + pad) dx = r.left - (m.left + pad);
+    else if (r.right > right) dx = r.right - right;
     if (dx || dy) map.panBy([dx, dy], { duration: 250 });
   }
 

@@ -334,3 +334,11 @@ Review fixes for the route library / explain round:
     the bbox is shifted by whole turns so its centre is in -180..180, then clamped. (h) The
     desktop legend moved left of the map buttons it used to cover. The Playwright script
     asserts each of these.
+    Follow-up (verifier round): on a phone the fitted card could end up beside the map
+    buttons after its vertical pan, so its own close (x) sat under the "Open this view in"
+    button; fitPopup now pans vertically first and then keeps the card left of the buttons
+    wherever it ends up next to them. The phone legend has a max width clear of the map
+    buttons (it wraps to two lines when the "trails" key shows). viewBbox() asks for every
+    longitude when the view still crosses the antimeridian after wrapping (world zoom only).
+    The Playwright script hit-tests the card's close button, checks the legend against the
+    map buttons and checks a crossing view.
