@@ -39,6 +39,7 @@ class Settings:
     pbf_file: str
     raw_dir: Path
     derived_dir: Path
+    library_subdir: str  # relative to root, so a Settings copy with another root moves it
     elevation_source: str
     tile_url: str
     valhalla_url: str
@@ -65,6 +66,11 @@ class Settings:
     @property
     def layers_geojson_path(self) -> Path:
         return self.derived_dir / "layers.geojson"
+
+    @property
+    def library_dir(self) -> Path:
+        """Imported rides / routes (data/library, gitignored: personal ride history)."""
+        return self.root / self.library_subdir
 
     @property
     def layers_raw_dir(self) -> Path:
@@ -108,6 +114,7 @@ def load_settings(root: Path | None = None) -> Settings:
         pbf_file=raw["data"]["pbf_file"],
         raw_dir=root / raw["data"]["raw_dir"],
         derived_dir=root / raw["data"]["derived_dir"],
+        library_subdir=raw["data"].get("library_dir", "data/library"),
         elevation_source=raw["elevation"].get("source", "3dep"),
         tile_url=raw["elevation"]["tile_url"],
         valhalla_url=raw["elevation"].get("valhalla_url", ""),
@@ -131,6 +138,18 @@ def load_yaml_config(name: str, root: Path | None = None) -> dict:
         return {}
     with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
+
+
+def load_secrets(root: Path | None = None) -> dict:
+    """config/secrets.toml (gitignored; see secrets.example.toml); {} when absent.
+
+    Only optional connectors read it (Ride with GPS); the core pipeline never needs a key.
+    """
+    path = (Path(root) if root else project_root()) / "config" / "secrets.toml"
+    if not path.exists():
+        return {}
+    with open(path, "rb") as f:
+        return tomllib.load(f)
 
 
 def load_bans(root: Path | None = None) -> dict:

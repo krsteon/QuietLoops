@@ -5,7 +5,7 @@ else
 PY ?= .venv/bin/python
 endif
 
-.PHONY: build layers check demo screenshot serve stats test lint install
+.PHONY: build layers check demo screenshot serve stats test lint install import library
 
 install:
 	$(PY) -m pip install -e ".[dev]"
@@ -15,6 +15,13 @@ build:
 
 layers:
 	$(PY) -m quietloops.cli layers $(if $(REFRESH),--refresh,)
+
+# make import FILES="~/Downloads/ride.gpx ~/Downloads/export_123.zip" [KIND=club_route]
+import:
+	$(PY) -m quietloops.cli import $(FILES) $(if $(KIND),--kind $(KIND),)
+
+library:
+	$(PY) -m quietloops.cli library
 
 stats:
 	$(PY) -m quietloops.cli stats

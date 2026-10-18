@@ -1,0 +1,83 @@
+# Personal route library: imports, map-matching and link handling (src/quietloops/library.py,
+# src/quietloops/matching.py). Imported files live in data/library/ (gitignored: it is the
+# rider's own ride history). Nothing here needs an API key; the optional Ride with GPS
+# connector reads its credentials from config/secrets.toml (see secrets.example.toml).
+
+import:
+  max_upload_mb: 60          # cap for POST /library/import (the CLI has no cap); a whole
+                             # Strava archive with photos is bigger: use `make import`
+  max_member_mb: 80          # one decompressed file inside a zip / .gz (zip-bomb guard)
+  simplify_m: 3              # stored track geometry, Douglas-Peucker in EPSG:32618
+  split_jump_m: 300          # a jump this long between consecutive points starts a new line
+                             # (GPS dropout, ride paused and moved) instead of a straight edge
+  min_points: 2
+  # Strava archive (activities.csv "Activity Type"): only these are imported. Compared
+  # lower-case with spaces / hyphens removed. Virtual rides have no real GPS track.
+  strava_cycling_types:
+    - ride
+    - ebikeride
+    - mountainbikeride
+    - emountainbikeride
+    - gravelride
+    - handcycle
+    - velomobile
+  # kind when the caller does not choose one: files with timestamps are rides you did,
+  # files without (planned routes, courses) are saved routes; RWGPS collections are club lists
+  default_kinds:
+    activity: own_ride
+    course: saved_route
+    rwgps_route: saved_route
+    rwgps_trip: own_ride
+    rwgps_collection: club_route
+
+match:
+  densify_m: 10              # track resampling before matching
+  match_radius_m: 25         # a track point this close to the matched roads counts as matched
+  node_snap_m: 20            # intersections the track passes within this become anchors
+  off_corridor_penalty: 25   # cost multiplier for roads the track does not follow
+  corridor_m: 30             # roads within this of the track are "on the track"
+  min_run_m: 60              # shorter on-network bits between off-network stretches are noise
+  bridge_max_m: 400          # off-network gaps up to this are routed through; longer = a gap
+  detour_factor: 2.0         # a hop between anchors longer than factor x track distance
+  detour_slack_m: 150        # + slack means the anchor is noise behind the rider: skipped
+  loop_prune_m: 150          # a path that returns to a node within this distance is GPS
+                             # noise (anchors jittering on short edges), not a real loop
+
+# Ride with GPS (optional, opt-in: DECISIONS.md). Official API v1, documented in
+# https://ridewithgps.com/api/v1/openapi.yaml: x-rwgps-api-key + x-rwgps-auth-token headers,
+# GET /api/v1/routes/{id}.json -> {"route": {..., "track_points": [{x: lon, y: lat, e, d}]}},
+# trips/{id}.json -> {"trip": ...}, collections/{id}.json -> {"collection": {routes, trips}}.
+# Non-public assets need ?privacy_code= (kept from the pasted link).
+rwgps:
+  base_url: "https://ridewithgps.com/api/v1"
+  link_pattern: 'ridewithgps\.com/(routes|trips|collections)/(\d+)'
+  max_collection_items: 50
+  timeout_s: 30
+  user_agent: "QuietLoops personal route planner (single rider)"
+  no_key_message: >-
+    Ride with GPS links need your own free API key, which is not set up
+    (config/secrets.toml; see config/secrets.example.toml). Instead, open the route on
+    ridewithgps.com, choose Export > GPX Track, and import that file here. The link is saved
+    as a bookmark.
+
+# Links QuietLoops never fetches (the sites' terms forbid scraping): they are saved as
+# bookmarks with a hint on how to export the GPX yourself.
+bookmark_sites:
+  - match: 'strava\.com'
+    site: Strava
+    hint: >-
+      QuietLoops does not read Strava pages. On the activity or route page use the menu
+      (...) > Export GPX, or import your whole Strava archive (Settings > My Account >
+      Download or Delete Your Account > Request your archive) with `make import`.
+  - match: 'komoot\.(com|de)'
+    site: Komoot
+    hint: QuietLoops does not read Komoot pages. On the tour page choose Download > GPX file, then import it here.
+  - match: 'alltrails\.com'
+    site: AllTrails
+    hint: QuietLoops does not read AllTrails pages. Use the trail's Download route option (GPX), then import it here.
+  - match: 'connect\.garmin\.com'
+    site: Garmin Connect
+    hint: QuietLoops does not read Garmin Connect pages. Use the activity's gear menu > Export to GPX (or the original FIT), then import it here.
+  - match: '.'
+    site: Web link
+    hint: QuietLoops only imports files (GPX, FIT, TCX, KML, Strava archive) and Ride with GPS links. Export a GPX from that site and import it here.

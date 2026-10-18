@@ -1,4 +1,4 @@
-"""Command line: build, layers, stats, loops, route, gpx, serve."""
+"""Command line: build, layers, stats, loops, route, import, library, explain, serve."""
 
 from __future__ import annotations
 
@@ -125,6 +125,8 @@ def print_candidates(cands: list[dict]) -> None:
         )
         print(f"     banned-road violations: {viol}")
         print(f"     why: {'; '.join(c['reasons'])}")
+        if c.get("explain"):
+            print(f"     expect: {c['explain']['summary']}")
 
 
 def cmd_loops(args: argparse.Namespace) -> None:
@@ -179,6 +181,72 @@ def cmd_route(args: argparse.Namespace) -> None:
         print("wrote", write_gpx(d, Path(args.gpx), "route"))
 
 
+def cmd_import(args: argparse.Namespace) -> None:
+    """Files, folders and Strava archives into data/library (no size cap here)."""
+    from .library import Library
+
+    lib = Library(load_settings())
+    for raw in args.paths:
+        path = Path(raw).expanduser()
+        if not path.exists():
+            print(f"{path}: not found")
+            continue
+        t0 = time.time()
+        report = lib.import_path(path, args.kind)
+        print(f"{path}: {report.summary()} ({time.time() - t0:.1f}s)")
+        for e in report.imported[:20]:
+            print(
+                f"  + {e['id']}  {e['date'] or '':10s}  {e['length_m'] / MILE_M:6.1f} mi  "
+                f"{e['kind']:11s} {e['name']}"
+            )
+        if len(report.imported) > 20:
+            print(f"  ... and {len(report.imported) - 20} more")
+        for s in report.skipped[: args.show_skipped]:
+            print(f"  - skipped {s['name']}: {s['reason']}")
+
+
+def cmd_library(_args: argparse.Namespace) -> None:
+    from .library import Library
+
+    lib = Library(load_settings())
+    rows = lib.entries()
+    print(f"{len(rows)} routes in {lib.dir}")
+    for e in rows:
+        print(
+            f"  {e['id']}  {e['date'] or '':10s}  {e['length_m'] / MILE_M:6.1f} mi  "
+            f"{e['kind']:11s} {e['source']:6s} {e['name']}"
+        )
+    for b in lib.bookmarks():
+        print(f"  {b['id']}  bookmark ({b['site']}): {b['url']}")
+
+
+def cmd_explain(args: argparse.Namespace) -> None:
+    """Map-match a library route and print the What to expect notes."""
+    from .explain import explain_route
+    from .library import Library
+    from .matching import match_track
+
+    lib = Library(load_settings())
+    entry = lib.get(args.id)
+    if entry is None:
+        sys.exit(f"no library entry {args.id!r} (see `quietloops library`)")
+    rg = routing_graph()
+    prefs = _prefs(args)
+    t0 = time.time()
+    m = match_track(rg, entry["lines"], prefs, lib.cfg)
+    if m.route is None:
+        sys.exit("none of this track is on the mapped roads")
+    md = m.to_dict()
+    ex = explain_route(rg, m.route, prefs, match=md)
+    print(
+        f"{entry['name']}: track {md['track_mi']} mi, matched {md['matched_mi']} mi, "
+        f"quality {md['quality'] * 100:.0f}% ({time.time() - t0:.1f}s)"
+    )
+    print(ex["summary"])
+    for n in ex["notes"]:
+        print(f"  {n['text']}")
+
+
 def cmd_serve(args: argparse.Namespace) -> None:
     import uvicorn
 
@@ -220,6 +288,21 @@ def main(argv: list[str] | None = None) -> None:
     rt.add_argument("--cap", type=int, default=4)
     rt.add_argument("--gpx", default=None)
     rt.set_defaults(func=cmd_route)
+
+    im = sub.add_parser("import", help="import GPX/FIT/TCX/KML files, folders, Strava zips")
+    im.add_argument("paths", nargs="+")
+    im.add_argument("--kind", choices=["own_ride", "saved_route", "club_route"], default=None)
+    im.add_argument("--show-skipped", type=int, default=10, help="list this many skipped files")
+    im.set_defaults(func=cmd_import)
+
+    li = sub.add_parser("library", help="list imported routes and bookmarks")
+    li.set_defaults(func=cmd_library)
+
+    ex = sub.add_parser("explain", help="match a library route and print What to expect")
+    ex.add_argument("id")
+    ex.add_argument("--hills", type=float, default=0.5)
+    ex.add_argument("--cap", type=int, default=4)
+    ex.set_defaults(func=cmd_explain)
 
     sv = sub.add_parser("serve", help="run the web app")
     sv.add_argument("--host", default="0.0.0.0")

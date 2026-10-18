@@ -6,3 +6,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 node_modules/
+# personal ride history and optional connector credentials never go into git
+data/library/
+config/secrets.toml

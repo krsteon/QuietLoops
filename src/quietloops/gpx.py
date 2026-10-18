@@ -77,6 +77,48 @@ def read_gpx_points(path: Path) -> list[tuple[float, float]]:
     return pts
 
 
+def parse_gpx(data: bytes | str) -> dict:
+    """GPX -> {"name", "time", "timed", "lines": [[(lon, lat), ...], ...]}.
+
+    Every track segment is its own line (a multi-track or paused file is never joined with
+    straight jumps); routes (<rte>) are used only when there are no tracks. "time" is the
+    first point time (ISO) and "timed" says whether the points carry timestamps (a ride
+    that happened rather than a planned route). Raises ValueError on unparseable XML.
+    """
+    text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+    try:
+        g = gpxpy.parse(text.lstrip("﻿ \t\r\n"))
+    except Exception as e:  # noqa: BLE001 - gpxpy raises its own exception types
+        raise ValueError(f"not a readable GPX file: {e}") from e
+    lines: list[list[tuple[float, float]]] = []
+    first_time = None
+    timed = False
+    for trk in g.tracks:
+        for seg in trk.segments:
+            pts = [(p.longitude, p.latitude) for p in seg.points if p.latitude is not None]
+            if pts:
+                lines.append(pts)
+            for p in seg.points:
+                if p.time is not None:
+                    timed = True
+                    first_time = first_time or p.time
+                    break
+    if not lines:
+        for rte in g.routes:
+            pts = [(p.longitude, p.latitude) for p in rte.points if p.latitude is not None]
+            if pts:
+                lines.append(pts)
+    name = g.name or next((t.name for t in g.tracks if t.name), None)
+    name = name or next((r.name for r in g.routes if r.name), None)
+    when = first_time or g.time
+    return {
+        "name": name,
+        "time": when.isoformat() if when else None,
+        "timed": timed,
+        "lines": lines,
+    }
+
+
 def _densify(x: np.ndarray, y: np.ndarray, step_m: float) -> tuple[np.ndarray, np.ndarray]:
     """Insert points every step_m along a polyline given in projected metres."""
     if len(x) < 2:

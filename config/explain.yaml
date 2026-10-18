@@ -1,0 +1,29 @@
+# "What to expect": plain-language notes for any route (src/quietloops/explain.py).
+# Every threshold lives here so the wording can be tuned without code changes.
+
+busy:
+  min_lts: 3                 # stretches on LTS >= this are called out
+  min_length_m: 160          # ...when at least this long (about 0.1 mi)
+  many_lanes: 4              # mention the lane count from this many lanes
+  merge_gap_m: 250           # quieter bits of the same road shorter than this stay inside
+banned:
+  min_length_m: 0            # every banned metre is reported
+unpaved:
+  min_length_m: 100
+crossings:
+  merge_within_m: 80         # crossing nodes this close (dual carriageways) are one crossing
+climbs:
+  smooth_m: 60               # elevation smoothing window along the route
+  end_drop_m: 6              # a climb ends once the road drops this far below its top
+  min_gain_m: 15             # about 50 ft
+  min_avg_grade: 0.03
+  max_notes: 3               # the biggest climbs; the steepest of them is labelled so
+  severity: {medium: 0.06, high: 0.09}   # average grade
+summary:
+  match_warn: 0.9            # imported tracks: say how much matched below this (or with gaps)
+  # share of the distance on LTS 1-2 -> lead word(s); the first threshold met wins
+  quiet_labels:
+    - [0.9, "Mostly quiet"]
+    - [0.7, "Fairly quiet"]
+    - [0.45, "Mixed"]
+    - [0.0, "Mostly busy roads"]

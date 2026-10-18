@@ -98,3 +98,13 @@ def test_edge_info(client, rg):
     assert r.status_code == 200
     assert r.json()["lts"] in (1, 2, 3, 4)
     assert client.get("/edge/nope").status_code == 404
+
+
+def test_route_and_loops_are_explained(client):
+    body = {"points": [[40.9944, -74.3350], [41.0078, -74.3380]], "close_loop": True}
+    ex = client.post("/route", json=body).json()["explain"]
+    assert ex["summary"] and isinstance(ex["notes"], list)
+    for n in ex["notes"]:
+        assert n["text"].startswith("Mile ") and n["from_m"] <= n["to_m"]
+    cand = client.post("/loops", json={"distance_mi": 5, "n": 1}).json()["candidates"][0]
+    assert "LTS 1–2" in cand["explain"]["summary"]

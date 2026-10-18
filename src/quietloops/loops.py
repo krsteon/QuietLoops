@@ -440,6 +440,9 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
         if n_in_window(looser) > n_in_window(chosen):
             chosen = looser
 
+    from .explain import explain_route, load_explain_config
+
+    ecfg = load_explain_config(settings.root)
     out = []
     for rank, (s, reasons, route, meta) in enumerate(chosen, start=1):
         route.name = _name_route(route, meta, req)
@@ -451,6 +454,7 @@ def generate(rg: RoutingGraph, req: LoopRequest, prefs: Prefs | None = None) -> 
                 "reasons": reasons,
                 "bearing": meta["bearing"],
                 "mode": req.mode,
+                "explain": explain_route(rg, route, prefs, ecfg),
             }
         )
         out.append(d)

@@ -1,5 +1,6 @@
 """FastAPI app: static web UI + JSON endpoints for stress map, routing, loops, GPX, prefs,
-and the trail/route browse layers (/browse, /browse/sources, /linkouts)."""
+the trail/route browse layers (/browse, /browse/sources, /linkouts) and the personal route
+library (/library: import files or links, list, delete, match + explain)."""
 
 from __future__ import annotations
 
@@ -8,14 +9,16 @@ import threading
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, conlist, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from .config import (
     load_bans,
+    load_secrets,
     load_settings,
     load_user_prefs,
     load_yaml_config,
@@ -51,6 +54,14 @@ def get_graph() -> RoutingGraph:
 
             _rg = routing_graph()
         return _rg
+
+
+def graph_or_503() -> RoutingGraph:
+    """The routing graph, or 503 with a hint when `make build` has not produced it yet
+    (endpoints that only read the library or the browse layers never call this)."""
+    if _rg is None and not load_settings().graph_path.exists():
+        raise HTTPException(503, "no routing graph yet: run `make build` on the server")
+    return get_graph()
 
 
 # a single [lat, lon] pair; range-checked by _check_points below
@@ -171,11 +182,15 @@ def route(body: RouteIn) -> dict:
         pts.append((rg.settings.home_lat, rg.settings.home_lon))
     if len(pts) < 2:
         raise HTTPException(400, "need at least two points")
-    r = route_points(rg, pts, _prefs(body.prefs))
+    from .explain import explain_route
+
+    prefs = _prefs(body.prefs)
+    r = route_points(rg, pts, prefs)
     if r is None:
         raise HTTPException(422, "no route between those points")
     d = r.to_dict()
     d["name"] = f"Manual route {d['distance_mi']:.1f} mi"
+    d["explain"] = explain_route(rg, r, prefs)
     return d
 
 
@@ -314,18 +329,42 @@ def browse(
     limit: int = Query(1500, ge=1),
     zoom: float | None = Query(None, ge=0, le=24),
 ) -> dict:
-    """Trail/route features intersecting bbox (GeoJSON), optionally simplified for a zoom."""
+    """Trail/route features intersecting bbox (GeoJSON), optionally simplified for a zoom.
+
+    The rider's own library tracks come first (source "library", kind own_ride /
+    saved_route / club_route); they are not subject to the limit."""
     box_ = _parse_bbox(bbox)
+    kinds_, sources_ = _csv(kinds), _csv(sources)
+    mine = _library_features(box_, kinds_, sources_)
     idx = _layer_index()
     if idx is None:
         return {
             "type": "FeatureCollection",
-            "features": [],
-            "total": 0,
+            "features": mine,
+            "total": len(mine),
             "truncated": False,
             "hint": "no trail/route layers yet: run `make layers` (or `make build`)",
         }
-    return idx.query(box_, _csv(kinds), _csv(sources), min(limit, BROWSE_LIMIT_MAX), zoom)
+    res = idx.query(box_, kinds_, sources_, min(limit, BROWSE_LIMIT_MAX), zoom)
+    res["features"] = mine + res["features"]
+    res["total"] += len(mine)
+    return res
+
+
+def _library_features(box_, kinds: set[str] | None, sources: set[str] | None) -> list[dict]:
+    from .library import KINDS as LIB_KINDS
+    from .library import Library
+
+    if sources is not None and "library" not in sources:
+        return []
+    if kinds is not None and not kinds & set(LIB_KINDS):
+        return []
+    feats = Library(load_settings()).features_in_bbox(
+        box_, kinds & set(LIB_KINDS) if kinds else None
+    )
+    for n, f in enumerate(feats):
+        f["id"] = 10_000_000 + n  # numeric feature ids never collide with layer indices
+    return feats
 
 
 @app.get("/browse/sources")
@@ -356,8 +395,27 @@ def browse_sources() -> dict:
                 "status": b.get("status", "not built"),
             }
         )
+    from .library import Library
+
+    n_lib = len(Library(s).entries())
+    sources.append(
+        {
+            "id": "library",
+            "label": "My library",
+            "kind": "library",
+            "attribution": None,
+            "disclaimer": None,
+            "licence": None,
+            "note": "your imported rides and routes (data/library)",
+            "enabled": True,
+            "count": n_lib,
+            "dropped_duplicates": 0,
+            "status": "ok",
+        }
+    )
     return {
         "built": idx is not None,
+        "library_count": n_lib,
         "built_at": idx.meta.get("built_at") if idx else None,
         "bbox": idx.meta.get("bbox") if idx else None,
         "kinds": list(KINDS),
@@ -373,6 +431,134 @@ def linkouts() -> dict:
     """Open-this-view-in URL templates from config/linkouts.yaml (nothing is fetched)."""
     cfg = load_yaml_config("linkouts.yaml")
     return {"linkouts": cfg.get("linkouts", [])}
+
+
+# ---------- personal route library (never needs the graph, except /match) ----------
+LibKind = Literal["own_ride", "saved_route", "club_route"]
+
+
+class ImportUrlIn(BaseModel):
+    url: str = Field(min_length=8, max_length=2000)
+    kind: LibKind | None = None
+
+
+class MatchIn(BaseModel):
+    prefs: PrefsIn = Field(default_factory=PrefsIn)
+
+
+def _library():
+    from .library import Library
+
+    return Library(load_settings())
+
+
+@app.post("/library/import")
+async def library_import(
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=255),
+    kind: LibKind | None = None,
+) -> dict:
+    """Raw file body (GPX / FIT / TCX / KML / .gz / zip / Strava archive) + ?filename=."""
+    from .library import UnreadableFile
+
+    lib = _library()
+    mb = float(lib.icfg.get("max_upload_mb", 60))
+    cap = int(mb * 2**20)
+    too_big = f"file is larger than {mb:g} MB; import big archives with `make import FILES=...`"
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > cap:
+        raise HTTPException(413, too_big)
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > cap:
+            raise HTTPException(413, too_big)
+    if not buf:
+        raise HTTPException(422, "empty upload")
+    try:
+        report = await run_in_threadpool(lib.import_bytes, bytes(buf), filename, kind)
+    except UnreadableFile as e:
+        raise HTTPException(422, f"{filename}: {e}") from e
+    return report.to_dict()
+
+
+@app.post("/library/import-url")
+def library_import_url(body: ImportUrlIn) -> dict:
+    """A pasted link: Ride with GPS through the optional connector, anything else a bookmark."""
+    from .library import ConnectorError
+
+    try:
+        return _library().import_url(body.url, body.kind)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    except ConnectorError as e:
+        raise HTTPException(502, str(e)) from e
+
+
+@app.get("/library")
+def library_list() -> dict:
+    from .library import KINDS as LIB_KINDS
+
+    lib = _library()
+    creds = load_secrets(lib.settings.root).get("ridewithgps") or {}
+    return {
+        "entries": lib.entries(),
+        "bookmarks": lib.bookmarks(),
+        "kinds": list(LIB_KINDS),
+        "connectors": {"rwgps": bool(creds.get("api_key") and creds.get("auth_token"))},
+        "max_upload_mb": lib.icfg.get("max_upload_mb", 60),
+    }
+
+
+@app.get("/library/{entry_id}")
+def library_get(entry_id: str) -> dict:
+    entry = _library().get(entry_id)
+    if entry is None:
+        raise HTTPException(404, "no such library entry")
+    return entry
+
+
+@app.delete("/library/{entry_id}")
+def library_delete(entry_id: str) -> dict:
+    if not _library().delete(entry_id):
+        raise HTTPException(404, "no such library entry")
+    return {"deleted": entry_id}
+
+
+@app.post("/library/{entry_id}/match")
+def library_match(entry_id: str, body: MatchIn | None = None) -> dict:
+    """Map-match a library track onto the graph -> the same Route dict as /route, plus
+    "match" (quality, gaps) and "explain" (What to expect)."""
+    from .explain import explain_route
+    from .matching import match_track
+
+    lib = _library()
+    entry = lib.get(entry_id)
+    if entry is None:
+        raise HTTPException(404, "no such library entry")
+    rg = graph_or_503()
+    prefs = _prefs((body or MatchIn()).prefs)
+    m = match_track(rg, entry["lines"], prefs, lib.cfg)
+    if m.route is None:
+        raise HTTPException(
+            422,
+            f"none of this track is on the mapped roads (the map covers "
+            f"{rg.G.graph.get('radius_miles', rg.settings.radius_miles):g} mi around home)",
+        )
+    md = m.to_dict()
+    d = m.route.to_dict()
+    d.update(
+        {
+            "name": entry["name"],
+            "library_id": entry_id,
+            "kind": entry["kind"],
+            "date": entry.get("date"),
+            "source": entry["source"],
+            "match": md,
+            "explain": explain_route(rg, m.route, prefs, match=md),
+        }
+    )
+    return d
 
 
 @app.get("/health")
