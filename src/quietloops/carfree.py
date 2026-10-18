@@ -1012,7 +1012,9 @@ def _longest_run(rg: RoutingGraph, edges: list[int]) -> float:
 
 
 def _mi1(m: float) -> str:
-    return f"{abs(m) / MILE_M:.1f}"
+    """Miles to one decimal, from the same 2-decimal value the option fields carry, so the
+    text and the UI's stat line (toFixed(1) of that field) never disagree."""
+    return f"{round(abs(m) / MILE_M, 2):.1f}"
 
 
 @dataclass
@@ -1441,7 +1443,7 @@ def _option(rg, route, prefs, cfg, f: _Cand, n: int, nodes, pos, protect_nodes) 
         "trail": trail,
         "label": lab,
         "added": added,
-        "gain": f"{max(gain_m, 0.0) / MILE_M:.1f}",
+        "gain": _mi1(max(gain_m, 0.0)),
         "near": near,
         "relation": tx.get("relation_crosses", "crosses")
         if on_route
