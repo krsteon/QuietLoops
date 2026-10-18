@@ -461,3 +461,39 @@ def test_woods_and_carfree_notes_and_stats(settings, cfg):
     assert [n["kind"] for n in ex["notes"]].index("woods") < [n["kind"] for n in ex["notes"]].index(
         "carfree"
     ) or cf["from_m"] < woods["from_m"]
+
+
+# ---------------------------------------------------------------- review fixes (DECISIONS 66+)
+def test_rough_agency_surface_beats_osm_gravel_off_corridors(cfg):
+    dirt = {"bike_use": "yes", "surface": "Dirt", "source": "mcpc"}
+    # a gravel-tagged park track that the county says is dirt (Yellow Trail, Tourne Park)
+    e = cls_of({"highway": "track", "surface": "gravel", "tracktype": "grade2"}, cfg, agency=dirt)
+    assert (e.cls, e.surface, e.surface_src) == (-1, "rough", "agency")
+    # a rail-trail name or a cycleway vouches for the path: OSM stays
+    e = cls_of({"highway": "path", "surface": "gravel", "name": "Old Rail Trail"}, cfg, agency=dirt)
+    assert e.cls == 2 and e.surface == "packed"
+    assert cls_of({"highway": "cycleway", "surface": "gravel"}, cfg, agency=dirt).cls == 1
+    # OSM cobblestone (old unhewn park roads, White's Road) is rough
+    paved = {"bike_use": "yes", "surface": "Paved", "source": "njsp"}
+    assert cls_of({"highway": "track", "surface": "cobblestone"}, cfg, agency=paved).cls == -1
+
+
+@pytest.mark.parametrize(("second_road", "indexed"), [(False, False), (True, True)])
+def test_dead_end_firm_track_into_the_woods_is_not_indexed(settings, cfg, second_road, indexed):
+    """A class-3 track with one road access whose far end only meets woods trails (Rye Cliff
+    Road, Old Jungle Habitat Entrance) is not offered; with a road at both ends it is."""
+    nodes = {1: (0.0, 0.0), 2: (500.0, 0.0), 3: (500.0, 800.0), 4: (900.0, 1200.0)}
+    nodes[5] = (1500.0, 800.0)
+    edges = [
+        {"u": 1, "v": 2, "name": "Road"},
+        {"u": 2, "v": 3, "highway": "track", "tracktype": "grade1", "name": "Park Track"},
+        {"u": 3, "v": 4, "highway": "path", "surface": "dirt", "name": "Woods"},
+    ]
+    if second_road:
+        edges.append({"u": 3, "v": 5, "name": "Far Road"})
+    rg = build_graph(settings, nodes, edges, home=1, cfg=cfg)
+    i = next(i for i in range(rg.n_edges) if rg.edge_data(i).get("name") == "Park Track")
+    assert rg.cf_cls[i] == 3
+    comp = rg.cf_components[int(rg.cf_comp_of_node[rg.eu[i]])]
+    assert comp.indexed is indexed
+    assert (rg.node_index[3] in set(rg.cf_tree_nodes.tolist())) is indexed

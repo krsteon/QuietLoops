@@ -7,11 +7,15 @@ bike_legal: ["yes", designated, permissive]   # quoted: YAML reads bare yes/no a
 surfaces:            # OSM surface=*
   paved: [asphalt, paved, concrete, "concrete:plates", paving_stones, sett, wood, metal]
   packed: [compacted, fine_gravel, gravel]
-  rough: [dirt, ground, earth, mud, grass, sand, rock, roots, woodchips, unpaved, pebblestone, stone, grass_paver]
+  rough: [dirt, ground, earth, mud, grass, sand, rock, roots, woodchips, unpaved, pebblestone, stone, grass_paver,
+          cobblestone, unhewn_cobblestone]   # OSM cobblestone is usually unhewn (old park roads)
 agency_surface:      # layers.geojson `surface`, lowercased + whitespace collapsed; fills only a missing OSM surface
   paved: [asphalt, paved, concrete, pavers, porouspavement, boardwalk, wood]
   packed: [gravel, stonedust, stonestonedust, aggregate, unpaved improved]
   rough: [dirt, natural, unpaved, grass, rocky, roots, "gravel/dirt", dirtstone, loose aggregate, unpaved native, stone, other]
+# OSM packed (gravel, or a grade2 track) but the agency says rough (dirt, natural) -> rough, unless
+# a cycleway, a corridor name or a bike route relation vouches for the path
+agency_rougher_wins: true
 # OSM tracktype=* standing in for a missing surface (grade1 solid, grade2 mostly gravel);
 # grade3-5 are excluded below
 tracktype_surface: {grade1: paved, grade2: packed}
@@ -52,10 +56,15 @@ sidepath:
   min_fraction: 0.6  # share of the edge within buffer_m of a routable road edge -> sidepath, cls at best 3
   road_min_lts: 2    # only roads with traffic count: a rail-trail beside a quiet LTS 1 street stays a bike path
 min_component_m: 400 # car-free networks shorter than this are not indexed for anchors/suggestions
+# a class-3 network (firm track, park road) with fewer road access points than this whose other
+# ends touch only woods or closed trails is a dead end into the woods: not indexed either
+dead_end_cls3_min_access: 2
 overrides: []        # [{match: {eid|name|osmid: ...}, cls: 1|2|3|-1, reason: "..."}]; later rules win
 labels: {1: "bike path", 2: "shared bike + walking path", 3: "bike-legal path"}
 stats:
   trail_run_min_m: 160   # route stats list car-free runs at least this long (route.trails)
+  merge_gap_m: 60        # runs split by a short crossing or a name variant ("X Phase 1") are one run
+  unverified_flag_m: 100 # a run or option with this much unverified car-free gets the amber flag
 routing:
   excluded_mult: 10.0
   closed_mult: 1000.0
@@ -65,6 +74,7 @@ loops:
   rank_bonus: 4.0
   credit: {1: 1.0, 2: 0.85, 3: 0.5}
   unverified_credit: 0.0
+  max_credit_passes: 2       # one out and back: a third pass over the same path earns nothing
   anchors:
     max_components: 12
     exits: [0.33, 0.66, 1.0]
@@ -72,8 +82,17 @@ loops:
     reach_factor: 1.1
     stretch_window: [0.6, 0.92]
     time_cap_s: 4.0
-    max_extra_lts34_mi: 1.5
-  reserve_slot: {min_pref: 1.0, min_carfree_mi: 0.25}
+    # a trail loop may carry this much more busy road than the quietest plain loop in the
+    # +-10 % window (LTS 3-4 together, and LTS 4 on its own); Prefer is the stricter default
+    max_extra_lts34_mi: {prefer: 1.0, seek: 1.5}
+    max_extra_lts4_mi: {prefer: 0.5, seek: 2.5}
+    # with a chosen direction, trails whose entry (from home) lies further off are skipped: one
+    # bearing step (30) plus the 30 deg the plain loops' via-points already spread to each side
+    max_bearing_off_deg: 60
+    max_trail_passes: 2        # no car-free edge ridden more than out and back
+    max_woods_mi: 0.05         # trail loops never ride woods trails (they are routed with woods_mult)
+    woods_mult: 1.0e6
+  reserve_slot: {min_pref: 1.0, min_carfree_mi: 0.25}   # distinct verified miles; no woods / closed miles
   hint_min_carfree_mi: 0.1   # /loops gets carfree_hint when no candidate rides this much car-free
 suggest:
   search_radius_m: 800
@@ -98,7 +117,13 @@ suggest:
   min_denominator_m: 805
   dedupe_jaccard: 0.5
   max_options: 3
-  time_cap_s: 0.3
+  time_cap_s: 2.0      # safety only: max_windows bounds the work (a hit cap returns partial: true)
+  unverified_need_share: 0.5   # gain mostly unverified -> unverified_min_gain_m
+  unverified_flag_m: 100       # this much unverified gained car-free -> amber flag + miles in the text
+  avoid_unpaved_max_m: 100     # with avoid-unpaved: no more unpaved metres added than this
+  unpaved_text_m: 160          # gained unpaved metres from which the text names them
+  out_and_back_max_sidepath_frac: 0.5   # out and back on a sidewalk-like path beside a road: no
+  through_sidepath_frac: 0.5   # a mostly-sidepath through variant must remove LTS 3-4 riding
   nearest_limit_mi: 8
   min_pref: 0.5        # suggestions route with carfree at least this
   excluded_mult: 1.0e6 # woods trails the route does not already use
@@ -107,9 +132,13 @@ text:
   through: "At mile {at_mi} the route {relation} the {trail} ({label}): this version {added} and rides {gain} mi more car-free"
   out_and_back: "At mile {at_mi} the {trail} ({label}) is {near}: this version {added} and rides {gain} mi more car-free (out and back on the trail)"
   skips: ", skips {lts34} mi of busy road (LTS 3-4) on {road}"
-  unverified: ", bike access not confirmed"
+  unverified: ", {mi} mi with bike access not confirmed"
   sidepath: ", path beside the road: watch driveways"
-  nearest: "Nearest car-free path: {trail}, {mi} mi away by quiet roads{via}"
+  unpaved: ", {mi} mi unpaved"
+  adds_busy: ", adds {mi} mi of busy road (LTS 3-4)"
+  nearest: "Nearest car-free path: {trail}, {mi} mi away by quiet roads"
+  nearest_busy: "Nearest car-free path: {trail}, {mi} mi away by road ({lts34} mi on busy roads, mostly {road})"
+  nearest_busy_min_mi: 0.1
   # fill-ins for the templates above
   relation_crosses: "crosses"
   relation_passes: "passes near"
@@ -118,5 +147,4 @@ text:
   added_more: "adds {mi} mi"
   added_less: "is {mi} mi shorter"
   added_same: "is about the same length"
-  via: " (via {road}, busy)"
   unnamed: "unnamed car-free path"

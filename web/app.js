@@ -62,10 +62,15 @@
     const r = await fetch(path, opts);
     if (!r.ok) {
       let msg = r.statusText;
-      try { msg = (await r.json()).detail || msg; } catch (e) { /* ignore */ }
+      try { msg = fmtDetail((await r.json()).detail) || msg; } catch (e) { /* ignore */ }
       throw new Error(msg);
     }
     return r;
+  }
+  // FastAPI's validation errors are a list of {loc, msg}; anything else is a string
+  function fmtDetail(d) {
+    if (Array.isArray(d)) return d.map((x) => (x && x.msg ? `${(x.loc || []).slice(1).join(".") || "request"}: ${x.msg}` : String(x))).join("; ");
+    return d == null ? "" : String(d);
   }
   // text from open data sources goes into popups: always escape it
   function esc(s) {
@@ -290,7 +295,7 @@
   document.querySelectorAll("#cap button").forEach((b) => b.addEventListener("click", () => {
     document.querySelectorAll("#cap button").forEach((x) => x.classList.toggle("on", x === b));
     state.prefs.stress_cap = parseInt(b.dataset.v, 10);
-    if (state.vias.length) rerouteManual();
+    if (state.vias.length) rerouteManual("stress limit changed");
   }));
   document.querySelectorAll("#mode button").forEach((b) => b.addEventListener("click", () => {
     document.querySelectorAll("#mode button").forEach((x) => x.classList.toggle("on", x === b));
@@ -305,7 +310,7 @@
   setCarfree([0, 0.5, 1].includes(recall("carfree", 0.5)) ? recall("carfree", 0.5) : 0.5, false);
   document.querySelectorAll("#carfree button").forEach((b) => b.addEventListener("click", () => {
     setCarfree(parseFloat(b.dataset.v), true);
-    if (state.vias.length) rerouteManual();
+    if (state.vias.length) rerouteManual("car-free preference changed");
   }));
   document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
   $("handle").addEventListener("click", () => $("panel").classList.toggle("collapsed"));
@@ -361,9 +366,17 @@
     const box = $("carfree-hint");
     box.style.display = h ? "block" : "none";
     if (!h) return;
-    const via = h.via_road ? ` (via ${h.via_road}, busy)` : "";
-    $("carfree-hint-text").textContent = `No car-free path fits this loop from home. Nearest: ${h.trail}, ${h.by_road_mi.toFixed(1)} mi by quiet roads${via}`;
-    $("carfree-hint-plan").onclick = () => planLoopThrough(h.lat, h.lon, h.trail);
+    // the server's wording: "by quiet roads" only when the way there is quiet
+    $("carfree-hint-text").textContent = `No car-free path fits this loop from home. ${h.text}`;
+    $("carfree-hint-plan").onclick = () => planTrailLoop(h);
+  }
+  // a loop that rides the nearest path: Seek out, through its nearest access point, long
+  // enough to get there and back plus up to 2 mi of trail each way
+  function planTrailLoop(h) {
+    const need = Math.ceil(2 * h.by_road_mi + 2 * Math.min(h.trail_mi || 1, 2));
+    const seek = state.prefs.carfree < 1;
+    if (seek) setCarfree(1, false);  // shown in the control, not remembered
+    planLoopThrough(h.lat, h.lon, h.trail, need, seek ? "Car-free paths set to Seek out" : "");
   }
 
   function ltsBar(m) {
@@ -427,7 +440,11 @@
   function fitCoords(coords, maxZoom) {
     const b = coords.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(coords[0], coords[0]));
     const wide = window.innerWidth >= 900;
-    map.fitBounds(b, { padding: wide ? 60 : { top: 110, bottom: window.innerHeight * 0.48, left: 30, right: 30 }, duration: 500, maxZoom: maxZoom || 18 });
+    // phones: keep the route (and the lettered option markers) clear of the zoom / locate
+    // buttons in the top-right corner
+    const ctrl = document.querySelector(".maplibregl-ctrl-top-right");
+    const right = Math.max(30, (ctrl ? ctrl.getBoundingClientRect().width : 40) + 14);
+    map.fitBounds(b, { padding: wide ? 60 : { top: 110, bottom: window.innerHeight * 0.48, left: 30, right }, duration: 500, maxZoom: maxZoom || 18 });
   }
 
   function renderRouteCard(r) {
@@ -466,10 +483,12 @@
   // ---------- car-free options (tap-ins onto rail-trails, greenways, bike paths) ----------
   const CF_COLOR = "#00796b";
   function cfOptions(r) { return (r && r.trail_options && r.trail_options.options) || []; }
+  // options are lettered (A, B, C) so they never read like the numbered via-points
+  function optLetter(n) { return String.fromCharCode(64 + n); }
   function drawCarfree(r) {
     const src = map.getSource("carfree-options");
     if (!src) return;
-    const features = cfOptions(r).map((o) => ({ type: "Feature", geometry: { type: "Point", coordinates: [o.tap[1], o.tap[0]] }, properties: { id: o.id, n: String(o.n) } }));
+    const features = cfOptions(r).map((o) => ({ type: "Feature", geometry: { type: "Point", coordinates: [o.tap[1], o.tap[0]] }, properties: { id: o.id, n: optLetter(o.n) } }));
     src.setData({ type: "FeatureCollection", features });
     map.getSource("carfree-preview").setData(empty);
   }
@@ -477,12 +496,14 @@
     const sign = (v) => (v > 0 ? "+" : v < 0 ? "−" : "±");
     const bits = [`${sign(o.added_mi)}${Math.abs(o.added_mi).toFixed(1)} mi`, `${o.carfree_gain_mi.toFixed(1)} mi car-free`];
     if (o.lts34_removed_mi >= 0.05) bits.push(`−${o.lts34_removed_mi.toFixed(1)} mi LTS 3-4`);
+    else if (o.lts34_net_mi >= 0.05) bits.push(`+${o.lts34_net_mi.toFixed(1)} mi LTS 3-4`);
+    if (o.unpaved_added_mi >= 0.1) bits.push(`${o.unpaved_added_mi.toFixed(1)} mi unpaved`);
     if (o.gain_change_ft) bits.push(`${sign(o.gain_change_ft)}${Math.abs(o.gain_change_ft)} ft`);
     return bits.join(" · ");
   }
   function flagsOf(o) {
     const f = [];
-    if (o.unverified) f.push("bike access not confirmed: check signs");
+    if (o.unverified) f.push(`${(o.unverified_mi || 0).toFixed(1)} mi with bike access not confirmed: check signs`);
     if (o.sidepath) f.push("path beside the road: watch driveways");
     return f.map((x) => `<span class="cf-flag">⚠ ${esc(x)}</span>`).join(" ");
   }
@@ -496,9 +517,8 @@
     box.style.display = opts.length || nearest || (tos && tos.note) ? "block" : "none";
     if (!opts.length) {
       if (nearest) {
-        const via = nearest.via_road ? ` (via ${esc(nearest.via_road)}, busy)` : "";
-        near.innerHTML = `Nearest car-free path: ${esc(nearest.trail)}, ${nearest.by_road_mi.toFixed(1)} mi away by quiet roads${via}<br><button class="small" id="cf-plan">Plan a loop through it</button>`;
-        $("cf-plan").onclick = () => planLoopThrough(nearest.lat, nearest.lon, nearest.trail);
+        near.innerHTML = `${esc(nearest.text)}<br><button class="small" id="cf-plan">Plan a loop that rides it</button>`;
+        $("cf-plan").onclick = () => planTrailLoop(nearest);
       } else if (tos && tos.note) {
         near.textContent = `Car-free options ${tos.note}.`;
       }
@@ -516,7 +536,7 @@
       div.dataset.ids = g.opts.map((o) => o.id).join(" ");
       const rows = g.opts.map((o) => {
         const btn = g.opts.length > 1 ? (o.kind === "through" ? "Ride through" : "Out and back") : "Use this version";
-        return `<div class="row2" data-id="${esc(o.id)}"><span class="cf-badge">${o.n}</span><div>
+        return `<div class="row2" data-id="${esc(o.id)}"><span class="cf-badge">${optLetter(o.n)}</span><div>
           <div class="txt">${esc(o.text)}</div><div class="stat">${esc(statLine(o))}</div>${flagsOf(o)}
           <div><button class="use" data-use="${esc(o.id)}">${btn}</button></div></div></div>`;
       }).join("");
@@ -551,12 +571,16 @@
     const o = cfOptions(r).find((x) => x.id === id);
     if (!o) return;
     const original = state.originalRoute || r;
-    const base = (original.name || "Route").replace(/ \+ .*$/, "");
+    // the applied version's own distance in its name (not the original's), within the
+    // server's 120-character limit (library names can be long)
+    const base = (original.name || "Route").replace(/ \+ .*$/, "").replace(/\b\d+(\.\d+)? mi\b/, `${o.distance_mi.toFixed(1)} mi`);
+    const suffix = ` + ${o.trail}`;
+    const name = (base.length + suffix.length > 120 ? base.slice(0, Math.max(0, 119 - suffix.length)) + "…" : base) + suffix;
     busy(true, "Building the car-free version…");
     try {
-      const res = await fetch("/route", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: o.path, protect: o.protect || [], prefs: currentPrefs(), name: `${base} + ${o.trail}` }) });
+      const res = await fetch("/route", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: o.path, protect: o.protect || [], prefs: currentPrefs(), name: name.slice(0, 120) }) });
       if (res.status === 409) { toast("This route is out of date; plan it again.", 4000); return; }
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+      if (!res.ok) throw new Error(fmtDetail((await res.json().catch(() => ({}))).detail) || res.statusText);
       const v = await res.json();
       v.cf_trail = o.trail;
       state.originalRoute = original;
@@ -718,12 +742,18 @@
     $("via-list").textContent = state.vias.length ? `${state.vias.length} via-point(s): ` + state.vias.map((v, i) => `${i + 1} (${v.lat.toFixed(4)}, ${v.lon.toFixed(4)})`).join(", ") : "No via-points yet.";
   }
 
-  let rerouteTimer = null;
-  function rerouteManual() {
+  let rerouteTimer = null, rerouteWhy = null;
+  // why: shown when the reroute replaces an applied car-free version (the rider may be on
+  // another tab and would not see the route change)
+  function rerouteManual(why) {
     clearTimeout(rerouteTimer);
+    if (why) rerouteWhy = why;
     rerouteTimer = setTimeout(doRerouteManual, 120);
   }
   async function doRerouteManual() {
+    const why = rerouteWhy;
+    rerouteWhy = null;
+    const hadApplied = !!state.originalRoute;
     if (!state.vias.length) { if (manualActive()) showRoute(null); return; }
     const h = state.config.home;
     const points = [[h.lat, h.lon], ...state.vias.map((v) => [v.lat, v.lon])];
@@ -732,6 +762,7 @@
       const r = await (await api("/route", { points, close_loop: state.closeLoop, prefs: currentPrefs() })).json();
       showRoute(r, { fit: false });
       if (r.violations.length) toast("⚠ Route uses banned road: " + r.violations.map((v) => v.road).join(", "), 4000);
+      else if (hadApplied) toast(`Car-free version replaced: ${why || "the route was planned again"}`, 4000);
     } catch (e) { toast("Routing failed: " + e.message); }
     finally { busy(false); }
   }
@@ -1141,7 +1172,7 @@
   }
 
   // feed a tapped trail point into the loop generator as a must-visit point
-  async function planLoopThrough(lat, lon, name) {
+  async function planLoopThrough(lat, lon, name, minMi, note) {
     setMustVisit({ lat, lon, name });
     showTab("loops");
     // showTab scrolls the sheet to the top (the sliders); bring the "Through: <trail>" chip
@@ -1152,13 +1183,15 @@
     const d = milesBetween(h.lat, h.lon, lat, lon);
     // a loop through a point d miles away is at least ~2.8 d on real roads (2 d straight-line
     // out and back, times the ~1.3 road detour, plus the turn at the far end)
-    const need = Math.min(30, Math.ceil(d * 2.8));
+    const need = Math.min(30, Math.max(Math.ceil(d * 2.8), minMi || 0));
     const slider = $("distance");
+    const msgs = note ? [note] : [];
     if (parseFloat(slider.value) < need) {
       slider.value = need;
       slider.dispatchEvent(new Event("input"));
-      toast(`Distance raised to ${need} mi to reach ${name}`, 3500);
+      msgs.unshift(`Distance raised to ${need} mi to reach ${name}`);
     }
+    if (msgs.length) toast(msgs.join(" · "), 3500);
     await generateLoops();
     if (state.tab === "loops") toChip();
   }

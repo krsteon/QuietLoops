@@ -236,6 +236,16 @@ def classify_tags(
     corridor = bool(
         trail_name and re.search(cfg.get("corridor_name_regex", "$^"), trail_name, re.I)
     )
+    # OSM packed but the agency says rough (MCPC "Dirt" on a gravel-tagged park track): the
+    # rougher value wins unless a cycleway, a corridor name or a bike route vouches for it
+    if (
+        cfg.get("agency_rougher_wins")
+        and surf == "packed"
+        and ag_surf == "rough"
+        and not (hw == "cycleway" or corridor or nets)
+    ):
+        surf, src = "rough", "agency"
+        out.surface, out.surface_src = surf, src
     why = _excluded(tags, cfg, agency, surf, hw, corridor, nets)
     if why:
         out.cls, out.reason = -1, why
@@ -603,6 +613,7 @@ class Component:
     nodes: np.ndarray
     access: dict[int, tuple[int, str]]  # node -> (lowest road LTS, road name)
     edges: np.ndarray  # directed car-free edge indices
+    indexed: bool = True  # offered for anchors / suggestions / nearest (see build_components)
 
 
 def edge_arrays(rg: RoutingGraph, cf: dict[str, EdgeCF]) -> None:
@@ -672,6 +683,12 @@ def build_components(rg: RoutingGraph) -> None:
     for e in idx:
         comp_edges.setdefault(int(labels[rg.eu[e]]), []).append(int(e))
     min_m = float(cfg.get("min_component_m", 400))
+    min_acc3 = int(cfg.get("dead_end_cls3_min_access", 0))
+    # nodes on a woods or closed trail: a class-3 dead end into them is not worth offering
+    woods_node = np.zeros(n_nodes, dtype=bool)
+    neg = np.nonzero(rg.cf_cls < 0)[0]
+    woods_node[rg.eu[neg]] = True
+    woods_node[rg.ev[neg]] = True
     tree_pts, tree_nodes = [], []
     for edges in comp_edges.values():
         ea = np.array(edges, dtype=np.int64)
@@ -707,9 +724,11 @@ def build_components(rg: RoutingGraph) -> None:
             access=access,
             edges=ea,
         )
+        dead_end = comp.cls == 3 and len(access) < min_acc3 and bool(woods_node[nodes].any())
+        comp.indexed = length >= min_m and not dead_end
         rg.cf_components.append(comp)
         rg.cf_comp_of_node[nodes] = comp.id
-        if length >= min_m:
+        if comp.indexed:
             tree_pts.append(np.c_[rg.xm[nodes], rg.ym[nodes]])
             tree_nodes.append(nodes)
     if tree_pts:
@@ -725,34 +744,28 @@ def label(cfg: dict, cls: int) -> str:
 
 
 # ---------------------------------------------------------------- route stats
-def route_stats(rg: RoutingGraph, edges: list[int]) -> dict:
-    """Car-free / closed / woods-trail miles and the car-free runs of an edge sequence."""
-    cfg = rg.cf_cfg
-    if not edges:
-        return {
-            "closed_miles": 0.0,
-            "excluded_trail_miles": 0.0,
-            "carfree_miles": 0.0,
-            "carfree_by_class": {"1": 0.0, "2": 0.0, "3": 0.0},
-            "carfree_unverified_miles": 0.0,
-            "trails": [],
-            "carfree_credit_mi": 0.0,
-        }
+def _same_trail(a: str | None, b: str | None) -> bool:
+    """Names that do not split a run: either missing, equal, or one a prefix of the other
+    ("Highlands Rail Trail" / "Highlands Rail Trail Phase 1")."""
+    if not a or not b:
+        return True
+    a, b = a.lower(), b.lower()
+    return a == b or a.startswith(b) or b.startswith(a)
+
+
+def carfree_runs(rg: RoutingGraph, edges) -> list[tuple[int, int]]:
+    """[i, j) index ranges of the car-free runs of an edge sequence. A run is not split by a
+    name variant of the same trail, and two runs of the same trail separated by less than
+    stats.merge_gap_m of other edges (a road crossing) are one run."""
+    sc = rg.cf_cfg.get("stats") or {}
+    gap_m = float(sc.get("merge_gap_m", 60))
     ea = np.asarray(edges)
+    if not len(ea):
+        return []
     L = rg.length[ea]
-    c = rg.cf_cls[ea].astype(int)
-    cf = c >= 1
-    out = {
-        "closed_miles": round(float(L[c == -2].sum()) / MILE_M, 3),
-        "excluded_trail_miles": round(float(L[c == -1].sum()) / MILE_M, 3),
-        "carfree_miles": round(float(L[cf].sum()) / MILE_M, 3),
-        "carfree_by_class": {str(k): round(float(L[c == k].sum()) / MILE_M, 3) for k in (1, 2, 3)},
-        "carfree_unverified_miles": round(float(L[cf & rg.cf_unverified[ea]].sum()) / MILE_M, 3),
-    }
-    min_m = float((cfg.get("stats") or {}).get("trail_run_min_m", 160))
-    starts = np.r_[0.0, np.cumsum(L)[:-1]]
-    runs = []
-    i, n = 0, len(edges)
+    cf = rg.cf_cls[ea] >= 1
+    raw: list[list] = []  # [i, j, name]
+    i, n = 0, len(ea)
     while i < n:
         if not cf[i]:
             i += 1
@@ -761,27 +774,84 @@ def route_stats(rg: RoutingGraph, edges: list[int]) -> dict:
         cur = rg.cf_name[ea[i]]
         while j < n and cf[j]:
             nm = rg.cf_name[ea[j]]
-            if nm and cur and nm != cur:
+            if not _same_trail(nm, cur):
                 break
             cur = cur or nm
             j += 1
-        runs.append((i, j))
+        raw.append([i, j, cur])
         i = j
+    runs: list[list] = []
+    for r in raw:
+        if runs:
+            p = runs[-1]
+            gap = float(L[p[1] : r[0]].sum())
+            if gap <= gap_m and _same_trail(p[2], r[2]):
+                p[1] = r[1]
+                p[2] = p[2] or r[2]
+                continue
+        runs.append(r)
+    return [(i, j) for i, j, _nm in runs]
+
+
+def route_stats(rg: RoutingGraph, edges: list[int]) -> dict:
+    """Car-free / closed / woods-trail miles and the car-free runs of an edge sequence.
+
+    carfree_miles counts every pass (it is what the rider rides); carfree_distinct_miles counts
+    each path once (out and back on 1 mi of trail: 2.0 and 1.0)."""
+    cfg = rg.cf_cfg
+    if not edges:
+        return {
+            "closed_miles": 0.0,
+            "excluded_trail_miles": 0.0,
+            "carfree_miles": 0.0,
+            "carfree_distinct_miles": 0.0,
+            "carfree_distinct_verified_miles": 0.0,
+            "carfree_by_class": {"1": 0.0, "2": 0.0, "3": 0.0},
+            "carfree_unverified_miles": 0.0,
+            "carfree_max_passes": 0,
+            "trails": [],
+            "carfree_credit_mi": 0.0,
+        }
+    ea = np.asarray(edges)
+    L = rg.length[ea]
+    c = rg.cf_cls[ea].astype(int)
+    cf = c >= 1
+    passes = _passes(rg, ea)
+    distinct = float((rg.length[ea] / passes)[cf].sum())
+    distinct_v = float((rg.length[ea] / passes)[cf & ~rg.cf_unverified[ea]].sum())
+    out = {
+        "closed_miles": round(float(L[c == -2].sum()) / MILE_M, 3),
+        "excluded_trail_miles": round(float(L[c == -1].sum()) / MILE_M, 3),
+        "carfree_miles": round(float(L[cf].sum()) / MILE_M, 3),
+        "carfree_distinct_miles": round(distinct / MILE_M, 3),
+        "carfree_distinct_verified_miles": round(distinct_v / MILE_M, 3),
+        "carfree_by_class": {str(k): round(float(L[c == k].sum()) / MILE_M, 3) for k in (1, 2, 3)},
+        "carfree_unverified_miles": round(float(L[cf & rg.cf_unverified[ea]].sum()) / MILE_M, 3),
+        "carfree_max_passes": int(passes[cf].max()) if cf.any() else 0,
+    }
+    st = cfg.get("stats") or {}
+    min_m = float(st.get("trail_run_min_m", 160))
+    flag_m = float(st.get("unverified_flag_m", 100))
+    starts = np.r_[0.0, np.cumsum(L)[:-1]]
     trails = []
-    for i, j in runs:
+    for i, j in carfree_runs(rg, ea):
         seg = ea[i:j]
-        m = float(L[i:j].sum())
+        on = cf[i:j]
+        m = float(L[i:j][on].sum())
         if m < min_m:
             continue
+        span = float(L[i:j].sum())
         by_cls: dict[int, float] = {}
         by_name: dict[str, float] = {}
-        for e, le in zip(seg, L[i:j], strict=True):
+        for e, le, ok in zip(seg, L[i:j], on, strict=True):
+            if not ok:
+                continue
             by_cls[int(rg.cf_cls[e])] = by_cls.get(int(rg.cf_cls[e]), 0.0) + float(le)
             if rg.cf_name[e]:
                 by_name[str(rg.cf_name[e])] = by_name.get(str(rg.cf_name[e]), 0.0) + float(le)
         k = max(by_cls, key=by_cls.get)
-        unv = float(L[i:j][rg.cf_unverified[seg]].sum())
-        sid = float(L[i:j][rg.cf_sidepath[seg]].sum())
+        unv = float(L[i:j][on & rg.cf_unverified[seg]].sum())
+        sid = float(L[i:j][on & rg.cf_sidepath[seg]].sum())
         trails.append(
             {
                 "name": max(by_name, key=by_name.get) if by_name else None,
@@ -789,10 +859,11 @@ def route_stats(rg: RoutingGraph, edges: list[int]) -> dict:
                 "label": label(cfg, k),
                 "miles": round(m / MILE_M, 2),
                 "from_mi": round(float(starts[i]) / MILE_M, 2),
-                "to_mi": round(float(starts[i] + m) / MILE_M, 2),
+                "to_mi": round(float(starts[i] + span) / MILE_M, 2),
                 "from_m": round(float(starts[i]), 1),
-                "to_m": round(float(starts[i] + m), 1),
-                "unverified": unv > 0.5 * m,
+                "to_m": round(float(starts[i] + span), 1),
+                "unverified": unv >= flag_m,
+                "unverified_mi": round(unv / MILE_M, 2),
                 "sidepath": sid > 0.5 * m,
             }
         )
@@ -801,11 +872,20 @@ def route_stats(rg: RoutingGraph, edges: list[int]) -> dict:
     return out
 
 
+def _passes(rg: RoutingGraph, ea: np.ndarray) -> np.ndarray:
+    """For each position, how often the route rides that edge (either direction) in total."""
+    keys = rg.eid[ea]
+    _u, inv, counts = np.unique(keys.astype(str), return_inverse=True, return_counts=True)
+    return counts[inv].astype(float)
+
+
 def credit_miles(rg: RoutingGraph, edges: list[int]) -> float:
-    """Car-free miles weighted by class credit (unverified miles get unverified_credit)."""
+    """Car-free miles weighted by class credit (unverified miles get unverified_credit); each
+    path earns credit for at most loops.max_credit_passes passes (one out and back)."""
     lc = rg.cf_cfg.get("loops") or {}
     credit = {int(k): float(v) for k, v in (lc.get("credit") or {}).items()}
     unv = float(lc.get("unverified_credit", 0.0))
+    cap = float(lc.get("max_credit_passes", 2))
     if not edges:
         return 0.0
     ea = np.asarray(edges)
@@ -813,6 +893,8 @@ def credit_miles(rg: RoutingGraph, edges: list[int]) -> float:
     w = np.array([credit.get(int(k), 0.0) for k in c])
     w = np.where(rg.cf_unverified[ea], unv, w)
     w = np.where(c >= 1, w, 0.0)
+    passes = _passes(rg, ea)
+    w = w * np.minimum(1.0, cap / passes)
     return float((rg.length[ea] * w).sum()) / MILE_M
 
 
@@ -908,13 +990,13 @@ def report(rg: RoutingGraph) -> str:
 
 # ---------------------------------------------------------------- suggestions
 # metric vector per edge for numpy sums: see _edge_metrics
-_LEN, _L34, _CF, _WCF, _ELEV, _BAN, _CLOSED, _EXCL, _UNV, _SIDE = range(10)
+_LEN, _L34, _CF, _WCF, _ELEV, _BAN, _CLOSED, _EXCL, _UNV, _SIDE, _UNP, _OVER = range(12)
 
 
 def _edge_metrics(rg: RoutingGraph, prefs: Prefs) -> np.ndarray:
-    """(n_edges, 10): length, LTS 3-4 m, car-free m, tier-weighted car-free m, climb m,
+    """(n_edges, 12): length, LTS 3-4 m, car-free m, tier-weighted car-free m, climb m,
     banned m (incl. the rider's own bans), closed m, woods-trail m, unverified car-free m,
-    sidepath car-free m."""
+    sidepath car-free m, unpaved m, m above the rider's stress cap."""
     sc = rg.cf_cfg.get("suggest") or {}
     tier = {int(k): float(v) for k, v in (sc.get("tier_weight") or {}).items()}
     uw = float(sc.get("unverified_weight", 0.4))
@@ -922,7 +1004,7 @@ def _edge_metrics(rg: RoutingGraph, prefs: Prefs) -> np.ndarray:
     cf = rg.cf_cls >= 1
     tw = np.array([tier.get(int(c), 0.0) for c in rg.cf_cls]) * np.where(rg.cf_unverified, uw, 1.0)
     banned = rg.banned | rg.user_banned_mask(prefs)
-    M = np.zeros((rg.n_edges, 10))
+    M = np.zeros((rg.n_edges, 12))
     M[:, _LEN] = L
     M[:, _L34] = np.where(rg.lts >= 3, L, 0.0)
     M[:, _CF] = np.where(cf, L, 0.0)
@@ -933,7 +1015,25 @@ def _edge_metrics(rg: RoutingGraph, prefs: Prefs) -> np.ndarray:
     M[:, _EXCL] = np.where(rg.cf_cls == -1, L, 0.0)
     M[:, _UNV] = np.where(cf & rg.cf_unverified, L, 0.0)
     M[:, _SIDE] = np.where(cf & rg.cf_sidepath, L, 0.0)
+    M[:, _UNP] = np.where(rg.unpaved, L, 0.0)
+    M[:, _OVER] = np.where(rg.lts > int(prefs.stress_cap), L, 0.0)
     return M
+
+
+def _trail_csr(rg: RoutingGraph, avoid_unpaved: bool):
+    """Trail-only lengths for spurs and through legs; without unpaved edges when the rider
+    avoids unpaved surfaces (built once per RoutingGraph)."""
+    if not avoid_unpaved:
+        return rg.cf_csr
+    m = getattr(rg, "_cf_csr_paved", None)
+    if m is None:
+        from scipy.sparse import csr_matrix
+
+        n = len(rg.node_ids)
+        keep = np.nonzero((rg.cf_cls >= 1) & ~rg.banned & rg._keep & ~rg.unpaved)[0]
+        m = csr_matrix((rg.length[keep], (rg.eu[keep], rg.ev[keep])), shape=(n, n))
+        rg._cf_csr_paved = m
+    return m
 
 
 def _csr_struct(rg: RoutingGraph):
@@ -1062,7 +1162,7 @@ def trail_options(
     if not edges:
         return {"options": [], "nearest": None}
     t0 = time.time()
-    cap = float(sc.get("time_cap_s", 0.3))
+    cap = float(sc.get("time_cap_s", 2.0))
     protect_nodes = set(protect_nodes or ())
     nodes = [int(rg.eu[edges[0]])] + [int(rg.ev[e]) for e in edges]
     ea = np.asarray(edges)
@@ -1145,8 +1245,12 @@ def trail_options(
         )
 
     nearest = None
+    # the nearest-path fallback never names a network the route already rides or touches
+    touched = {c for c, m in ridden.items() if m > 0} | {
+        int(c) for c in rg.cf_comp_of_node[np.asarray(nodes)] if c >= 0
+    }
     if not windows:
-        nearest = nearest_carfree(rg, nodes, exclude={c for c, m in ridden.items() if m > 0})
+        nearest = nearest_carfree(rg, nodes, exclude=touched)
         return {"options": [], "nearest": nearest}
 
     # b. weights: car-free preference at least min_pref; woods trails the route does not use
@@ -1179,19 +1283,28 @@ def trail_options(
     min_den = float(sc.get("min_denominator_m", 805))
     limit = 3.0 * (slack + max_added)
     off_mult = float(sc.get("off_window_mult", 3.0))
+    need_share = float(sc.get("unverified_need_share", 0.5))
+    avoid_unp = bool(prefs.avoid_unpaved)
+    unp_max = float(sc.get("avoid_unpaved_max_m", 100))
+    capped = int(prefs.stress_cap) < 4
+    oab_side = float(sc.get("out_and_back_max_sidepath_frac", 0.5))
+    thr_side = float(sc.get("through_sidepath_frac", 0.5))
+    trail_csr = _trail_csr(rg, avoid_unp)
 
-    def accept(m: np.ndarray, run_m: float, why: list | None = None) -> bool:
+    def accept(m: np.ndarray, run_m: float, kind: str, why: list | None = None) -> bool:
         if why is not None:
             why.append(
                 f"gain {m[_CF]:.0f} run {run_m:.0f} added {m[_LEN]:.0f} (max {max_added:.0f}) "
                 f"ban {m[_BAN]:.0f} closed {m[_CLOSED]:.0f} woods {m[_EXCL]:.0f} "
-                f"lts34 {m[_L34]:.0f}"
+                f"lts34 {m[_L34]:.0f} over-cap {m[_OVER]:.0f} unpaved {m[_UNP]:.0f} "
+                f"sidepath {m[_SIDE]:.0f}"
             )
         gain = m[_CF]
         unv_share = m[_UNV] / gain if gain > 0 else 0.0
-        need = float(sc.get("unverified_min_gain_m", 800)) if unv_share > 0.5 else min_gain
+        side_share = m[_SIDE] / gain if gain > 0 else 0.0
+        need = float(sc.get("unverified_min_gain_m", 800)) if unv_share > need_share else min_gain
         added = m[_LEN]
-        return (
+        return bool(
             gain >= need
             and run_m >= min_run
             and min_saved <= added <= max_added
@@ -1200,6 +1313,13 @@ def trail_options(
             and m[_CLOSED] <= 1e-6
             and m[_EXCL] <= 1e-6
             and m[_L34] <= float(sc.get("max_net_lts34_m", 160))
+            # the rider's own limits: no extra road above the stress cap, no gravel when
+            # avoiding unpaved surfaces
+            and (not capped or m[_OVER] <= 1e-6)
+            and (not avoid_unp or m[_UNP] <= unp_max)
+            # a sidewalk-like path beside a road is worth it only instead of that road
+            and not (kind == "out_and_back" and side_share > oab_side)
+            and not (kind == "through" and side_share > thr_side and m[_L34] >= -1e-6)
         )
 
     def rank_of(m: np.ndarray) -> float:
@@ -1223,12 +1343,22 @@ def trail_options(
             return None
         m = M[new_mid].sum(axis=0) - (M[old_mid].sum(axis=0) if old_mid else 0.0)
         run_m = _longest_run(rg, new_mid)
-        if not accept(m, run_m):
+        if not accept(m, run_m, kind):
             return None
-        # where the variant reaches the tap point x, measured from where it leaves the route
+        # the entry point actually ridden: pruning can drop the planned x when the route
+        # already ran along the trail, so take the first edge of the network in the change
         vpos = np.r_[0.0, np.cumsum(rg.length[np.asarray(new_mid)])]
-        vnodes = [int(rg.eu[new_mid[0]])] + [int(rg.ev[e]) for e in new_mid]
-        near_m = float(vpos[vnodes.index(x)]) if x in vnodes else 0.0
+        on_c = [
+            k
+            for k, e in enumerate(new_mid)
+            if rg.cf_cls[e] >= 1 and int(rg.cf_comp_of_node[rg.eu[e]]) == c
+        ]
+        if not on_c:
+            return None
+        x = int(rg.eu[new_mid[on_c[0]]])
+        near_m = float(vpos[on_c[0]])
+        if kind == "out_and_back" and end not in {int(rg.ev[e]) for e in new_mid}:
+            return None
         new_names = {road_name(rg.edge_data(e)) for e in new_mid}
         busy: dict[str, float] = {}
         for e in old_mid:
@@ -1257,8 +1387,10 @@ def trail_options(
         return M[e_list].sum(axis=0) if e_list else np.zeros(M.shape[1])
 
     found: list[_Cand] = []
+    partial = False
     for _prio, c, A, B, _ps in windows:
         if time.time() - t0 > cap:
+            partial = True
             break
         comp = rg.cf_components[c]
         # route edges outside the window cost more (no backtracking onto them); a road the
@@ -1289,7 +1421,7 @@ def trail_options(
             if ax is None:
                 continue
             dt, pt = dijkstra(
-                rg.cf_csr, directed=True, indices=x, return_predecessors=True, limit=2 * spur_max
+                trail_csr, directed=True, indices=x, return_predecessors=True, limit=2 * spur_max
             )
             m_ax = seg(ax)
             # through: x -> y along the trail, then on to B
@@ -1303,11 +1435,11 @@ def trail_options(
                 if yb is None or xy is None:
                     continue
                 m = m_ax + seg(xy) + seg(yb) - old
-                if accept(m, float(dt[y])):
+                if accept(m, float(dt[y]), "through"):
                     approx.append((rank_of(m), "through", x, y, ax + xy + yb, set()))
                 elif log.isEnabledFor(logging.DEBUG):
                     why: list[str] = []
-                    accept(m, float(dt[y]), why)
+                    accept(m, float(dt[y]), "through", why)
                     log.debug("  through %d->%d rejected: %s", x, y, why[0])
             # out-and-back: as far along the trail as the added-distance budget allows
             if x not in to_b:
@@ -1335,11 +1467,11 @@ def trail_options(
             if min(back) < 0:
                 continue  # a one-way piece cannot be ridden back
             m = m_ax + seg(xf) + seg(back) + seg(xb) - old
-            if accept(m, float(dt[F])):
+            if accept(m, float(dt[F]), "out_and_back"):
                 approx.append((rank_of(m), "out_and_back", x, F, ax + xf + back + xb, {F}))
             elif log.isEnabledFor(logging.DEBUG):
                 why = []
-                accept(m, float(dt[F]), why)
+                accept(m, float(dt[F]), "out_and_back", why)
                 log.debug("  out-and-back %d->%d rejected: %s", x, F, why[0])
         log.debug(
             "window %s: %d entries, %d exits, %d through + %d out-and-back pass the screen",
@@ -1383,9 +1515,16 @@ def trail_options(
         _option(rg, route, prefs, cfg, f, n, nodes, pos, protect_nodes)
         for n, f in enumerate(kept, 1)
     ]
-    if not options:
-        nearest = nearest_carfree(rg, nodes, exclude={c for c, m in ridden.items() if m > 0})
-    return {"options": options, "nearest": nearest}
+    out: dict = {"options": options, "nearest": None}
+    if partial:
+        # safety cap hit (a loaded machine): say so instead of a misleading "nearest" line
+        log.info("trail_options: time cap %.1f s hit after %d windows", cap, len(found))
+        out["partial"] = True
+        if not options:
+            out["note"] = "were not finished in time; plan the route again"
+    elif not options:
+        out["nearest"] = nearest_carfree(rg, nodes, exclude=touched)
+    return out
 
 
 def _option(rg, route, prefs, cfg, f: _Cand, n: int, nodes, pos, protect_nodes) -> dict:
@@ -1415,8 +1554,11 @@ def _option(rg, route, prefs, cfg, f: _Cand, n: int, nodes, pos, protect_nodes) 
     trail = (max(by_name, key=by_name.get) if by_name else comp.name) or tx.get(
         "unnamed", "unnamed car-free path"
     )
-    unverified = tot > 0 and unv > 0.5 * tot
+    sc = cfg.get("suggest") or {}
+    # any real amount of unverified access is flagged (not only a majority of the gain)
+    unverified = unv >= float(sc.get("unverified_flag_m", 100))
     sidepath = tot > 0 and side > 0.5 * tot
+    unpaved_m = max(0.0, float(f.m[_UNP]))
     lab = label(cfg, cls)
     at_m = float(pos[f.i0])
     added_m = r.distance_m - route.distance_m
@@ -1453,11 +1595,20 @@ def _option(rg, route, prefs, cfg, f: _Cand, n: int, nodes, pos, protect_nodes) 
     text = tx.get(key, "").format(**vals)
     if lts34_net < -0.05 * MILE_M and f.replaced:
         text += tx.get("skips", "").format(lts34=_mi1(-lts34_net), road=f.replaced)
+    elif round(lts34_net / MILE_M, 2) >= 0.05:
+        text += tx.get("adds_busy", ", adds {mi} mi of busy road (LTS 3-4)").format(
+            mi=_mi1(lts34_net)
+        )
+    if unpaved_m >= float(sc.get("unpaved_text_m", 160)):
+        text += tx.get("unpaved", ", {mi} mi unpaved").format(mi=_mi1(unpaved_m))
     if unverified:
-        text += tx.get("unverified", "")
+        text += tx.get("unverified", ", {mi} mi with bike access not confirmed").format(
+            mi=_mi1(unv)
+        )
     if sidepath:
         text += tx.get("sidepath", "")
     text += "."
+    tap = int(rg.eu[new_mid[0]])
     coords: list[list[float]] = []
     for e in new_mid:
         pts = [[round(x, 6), round(y, 6)] for x, y in rg.edge_data(e)["geometry"].coords]
@@ -1472,7 +1623,12 @@ def _option(rg, route, prefs, cfg, f: _Cand, n: int, nodes, pos, protect_nodes) 
         "sidepath": bool(sidepath),
         "kind": f.kind,
         "at_mi": round(at_m / MILE_M, 2),
-        "tap": [round(float(rg.lat[f.x]), 6), round(float(rg.lon[f.x]), 6)],
+        # where the variant leaves the route ("At mile N", the map marker) and where it
+        # gets onto the trail (the same point when the trail is right here)
+        "tap": [round(float(rg.lat[tap]), 6), round(float(rg.lon[tap]), 6)],
+        "entry": [round(float(rg.lat[f.x]), 6), round(float(rg.lon[f.x]), 6)],
+        "unverified_mi": round(unv / MILE_M, 2),
+        "unpaved_added_mi": round(unpaved_m / MILE_M, 2),
         "turnaround": [round(float(rg.lat[f.end]), 6), round(float(rg.lon[f.end]), 6)]
         if f.kind == "out_and_back"
         else None,
@@ -1524,10 +1680,9 @@ def nearest_carfree(
         min_only=True,
         limit=lim_m * 4.0,
     )
-    min_m = float(cfg.get("min_component_m", 400))
     best = None
     for c in rg.cf_components:
-        if c.id in exclude or c.length_m < min_m:
+        if c.id in exclude or not c.indexed:
             continue
         for nd in c.access:
             if np.isfinite(dist[nd]) and (best is None or dist[nd] < best[0]):
@@ -1558,7 +1713,16 @@ def nearest_carfree(
     via = max(busy, key=busy.get) if busy else None
     trail = comp.name or tx.get("unnamed", "unnamed car-free path")
     mi = f"{length / MILE_M:.1f}"
-    via_txt = tx.get("via", " (via {road}, busy)").format(road=via) if via else ""
+    # "by quiet roads" only when the way there really is quiet
+    if via and lts34 / MILE_M >= float(tx.get("nearest_busy_min_mi", 0.1)):
+        text = tx.get(
+            "nearest_busy",
+            "Nearest car-free path: {trail}, {mi} mi away by road ({lts34} mi on busy roads, "
+            "mostly {road})",
+        ).format(trail=trail, mi=mi, lts34=f"{lts34 / MILE_M:.1f}", road=via)
+    else:
+        text = tx.get("nearest", "Nearest car-free path: {trail}, {mi} mi away by quiet roads")
+        text = text.format(trail=trail, mi=mi)
     return {
         "trail": trail,
         "cls": int(comp.cls),
@@ -1566,11 +1730,10 @@ def nearest_carfree(
         "by_road_mi": round(length / MILE_M, 2),
         "lts34_mi": round(lts34 / MILE_M, 2),
         "via_road": via,
+        "trail_mi": round(comp.length_m / MILE_M, 2),
         "lat": round(float(rg.lat[nd]), 6),
         "lon": round(float(rg.lon[nd]), 6),
-        "text": tx.get(
-            "nearest", "Nearest car-free path: {trail}, {mi} mi away by quiet roads{via}"
-        ).format(trail=trail, mi=mi, via=via_txt),
+        "text": text,
     }
 
 

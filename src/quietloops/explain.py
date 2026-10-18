@@ -254,7 +254,10 @@ def explain_route(
     notes += _carfree_notes(rg, route, ea, start, cfg.get("carfree", {}))
     # tap-in options: where the route could hop onto a car-free path
     for o in options or []:
-        tpl = cfg.get("trail_option", "Car-free option: the {trail} is {near} here")
+        # near is a place phrase already ("right here", "0.4 mi away by road")
+        tpl = cfg.get(
+            "trail_option", "Car-free option: the {trail} is {near}; see Car-free options"
+        )
         text = tpl.format(trail=o["trail"], near=o.get("near") or "near")
         at = float(o["at_mi"]) * MILE_M
         ll = (o["tap"][1], o["tap"][0]) if o.get("tap") else None
@@ -351,21 +354,38 @@ def _beside_road(rg: RoutingGraph, e: int) -> str | None:
 def _carfree_notes(rg: RoutingGraph, route: Route, ea, start, cc: dict) -> list[dict]:
     out = []
     min_m = float(cc.get("min_length_m", 160))
-    for t in route.extra.get("trails") or []:
-        a, b = float(t["from_m"]), float(t["to_m"])
-        if b - a < min_m:
+    runs = [
+        t for t in route.extra.get("trails") or [] if float(t["to_m"]) - float(t["from_m"]) >= min_m
+    ]
+    # u-turns on a car-free edge anywhere in the route (an applied out-and-back): the
+    # turnaround hint goes to the nearest run, even when the turn is on a short end piece
+    # that is not part of a listed run
+    near_m = float(cc.get("turnaround_within_m", 200))
+    turn_run: set[int] = set()
+    for k in range(len(ea) - 1):
+        if int(rg.reverse[ea[k]]) != int(ea[k + 1]) or rg.cf_cls[ea[k]] < 1:
             continue
+        p = float(start[k + 1])
+        best, best_d = None, near_m
+        for ri, t in enumerate(runs):
+            d = max(float(t["from_m"]) - p, p - float(t["to_m"]), 0.0)
+            if d <= best_d:
+                best, best_d = ri, d
+        if best is not None:
+            turn_run.add(best)
+    for ri, t in enumerate(runs):
+        a, b = float(t["from_m"]), float(t["to_m"])
         name = t.get("name") or cc.get("unnamed", "car-free path")
         bits = [cc.get("run", "{trail}: {label}, no cars").format(trail=name, label=t["label"])]
         inside = (start >= a - 0.5) & (start < b - 0.5)
         idx = np.nonzero(inside)[0]
         if t.get("unverified"):
-            bits.append(cc.get("unverified", "bike access not confirmed"))
+            tpl = cc.get("unverified", "{mi} mi with bike access not confirmed")
+            bits.append(tpl.format(mi=f"{float(t.get('unverified_mi') or 0.0):.1f}"))
         if t.get("sidepath") and len(idx):
             road = _beside_road(rg, int(ea[idx[len(idx) // 2]])) or "the road"
             bits.append(cc.get("sidepath", "path beside {road}").format(road=road))
-        # an applied out-and-back on the trail: the turnaround is inside the run
-        if any(int(rg.reverse[ea[k]]) == int(ea[k + 1]) for k in idx if k + 1 < len(ea)):
+        if ri in turn_run:
             bits.append(cc.get("turnaround", "turn around at the end"))
         k = int(idx[len(idx) // 2]) if len(idx) else 0
         c = rg.edge_data(int(ea[k]))["geometry"].coords

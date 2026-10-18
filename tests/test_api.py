@@ -137,7 +137,9 @@ def test_route_by_path_rejects_stale_and_bad_input(client, settings):
     both = {"points": [home, home], "path": path}
     assert client.post("/route", json=both).status_code == 422
     assert client.post("/route", json={}).status_code == 422
-    assert client.post("/route", json={"path": path, "name": "x" * 121}).status_code == 422
+    # a long library name + " + <trail>" is cut to 120 characters, not refused
+    long = client.post("/route", json={"path": path, "name": "x" * 121 + " + Rail Trail"})
+    assert long.status_code == 200 and long.json()["name"] == "x" * 120
 
 
 def test_carfree_preference_is_validated(client, settings):

@@ -104,11 +104,43 @@ def test_mtb_singletrack_is_never_indexed(crg):
             assert crg.cf_cls[i] < 1 or not ({int(crg.eu[i]), int(crg.ev[i])} <= indexed), name
 
 
+def _lts4(c):
+    return float(c["miles_by_lts"].get("4", c["miles_by_lts"].get(4, 0.0)))
+
+
 def test_fifteen_mile_loops_find_the_rail_trail(crg):
     seek, _ = loops(crg, 15, 1.0)
+    # out and back on the Highlands Rail Trail (1.17 mi of path, ridden twice; DECISIONS 67)
     assert max(_verified(c) for c in seek if _inside(c, 15)) >= 2.0
+    for c in seek:
+        if c.get("trail"):
+            assert c["carfree_max_passes"] <= 2 and c["excluded_trail_miles"] <= 0.05, c["name"]
+    # Prefer (the default) does not buy the trail with 40-45 mph county road: a trail loop
+    # carries at most 0.5 mi more LTS 4 than the quietest plain loop in the window
     prefer, _ = loops(crg, 15, 0.5)
-    assert max(_verified(c) for c in prefer if _inside(c, 15)) >= 1.5
+    plain = [_lts4(c) for c in prefer if not c.get("trail") and _inside(c, 15)]
+    for c in prefer:
+        if c.get("trail") and plain:
+            assert _lts4(c) <= min(plain) + 0.5 + 1e-6, c["name"]
+
+
+@pytest.mark.parametrize(("miles", "bearing", "carfree"), [(15, 270, 0.5), (22, 270, 1.0)])
+def test_trail_loops_follow_the_chosen_direction(crg, miles, bearing, carfree):
+    cands = generate(
+        crg, LoopRequest(distance_mi=miles, bearing=bearing, n=5), Prefs(carfree=carfree)
+    )
+    for c in cands:
+        assert abs(((c["bearing"] - bearing + 180) % 360) - 180) <= 60, c["name"]
+
+
+def test_trail_loops_never_ride_woods_trails(crg):
+    """18 mi east, Seek out: the Highlands Rail Trail loops used to cut through Posts Brook
+    Trail (Norvin Green, no bikes) on the stretch leg."""
+    cands = generate(crg, LoopRequest(distance_mi=18, bearing=90, n=5), Prefs(carfree=1.0))
+    assert any(c.get("trail") for c in cands)
+    for c in cands:
+        if c.get("trail") or c["carfree_miles"] >= 0.25:
+            assert c["excluded_trail_miles"] <= 0.05 and c["closed_miles"] == 0.0, c["name"]
 
 
 def test_ten_mile_seek_out(crg):
@@ -131,6 +163,9 @@ def test_five_mile_loop_points_to_the_nearest_path(crg):
     assert first["options"] == []
     assert "Highlands Rail Trail" in first["nearest"]["trail"]
     assert 3.5 <= first["nearest"]["by_road_mi"] <= 6.5
+    # the way there includes Union Avenue (LTS 4): never "by quiet roads"
+    assert first["nearest"]["lts34_mi"] >= 0.1
+    assert "quiet" not in first["nearest"]["text"] and "on busy roads" in first["nearest"]["text"]
 
 
 def _manual(crg, settings):
@@ -151,6 +186,11 @@ def test_manual_route_gets_a_pompton_valley_option(crg, settings):
     o = pv[0]
     assert o["added_mi"] <= 3.0 and o["carfree_gain_mi"] >= 1.0
     assert o["closed_miles"] == 0.0
+    for o in res["options"]:  # the marker, the entry and the turnaround are on the variant
+        idx = [crg.node_index[n] for n in o["path"]]
+        ll = {(round(float(crg.lat[i]), 6), round(float(crg.lon[i]), 6)) for i in idx}
+        for k in ("tap", "entry", "turnaround"):
+            assert o[k] is None or tuple(o[k]) in ll, (k, o["text"])
 
 
 def test_applying_an_option_through_the_api(crg, settings):

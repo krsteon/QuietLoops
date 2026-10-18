@@ -320,3 +320,227 @@ def test_reserved_slot_brings_in_a_carfree_loop():
     out = _reserve_carfree_slot(chosen, pool, 10 * MILE_M, 1.0, lc)
     assert out[-1] is trail and out[:2] == chosen[:2]
     assert _reserve_carfree_slot(chosen, pool, 10 * MILE_M, 0.5, lc) == chosen  # Prefer only
+
+
+# ---------------------------------------------------------------- review fixes (DECISIONS 66+)
+def _on_path(rg, o, latlon):
+    nodes = {
+        (round(float(rg.lat[rg.node_index[n]]), 6), round(float(rg.lon[rg.node_index[n]]), 6))
+        for n in o["path"]
+    }
+    return tuple(latlon) in nodes
+
+
+def test_tap_entry_and_turnaround_lie_on_the_option_path(parallel, dead_end):
+    for rg in (parallel, dead_end):
+        route = _route(rg, [1, 2, 3, 4, 5])
+        opts = trail_options(rg, route, Prefs(carfree=0.5))["options"]
+        assert opts
+        for o in opts:
+            assert _on_path(rg, o, o["tap"]) and _on_path(rg, o, o["entry"]), o["text"]
+            if o["turnaround"]:
+                assert _on_path(rg, o, o["turnaround"]), o["text"]
+
+
+def test_tap_is_where_the_variant_leaves_the_route_and_entry_is_recomputed(settings, cfg):
+    """The route already rides the first stretch of the trail; the option's marker is where
+    the variant leaves the route, its entry is on the trail, and 'near' is measured on the
+    variant (never a fallback 'right here' for a node the variant does not visit)."""
+    nodes = {i + 1: xy for i, xy in enumerate(ROAD)}
+    nodes.update({21: (1000.0, 300.0), 22: (1000.0, 1300.0), 23: (500.0, 300.0)})
+    edges = [
+        {"u": 1, "v": 2},
+        {"u": 2, "v": 3},
+        {"u": 3, "v": 4},
+        {"u": 4, "v": 5},
+        {"u": 2, "v": 23},
+        {"u": 23, "v": 21, "highway": "cycleway", "surface": "asphalt", "name": "North Path"},
+        {"u": 21, "v": 22, "highway": "cycleway", "surface": "asphalt", "name": "North Path"},
+        {"u": 21, "v": 3, "name": "Link"},
+    ]
+    rg = build_graph(settings, nodes, edges, home=1, cfg=cfg)
+    route = _route(rg, [1, 2, 23, 21, 3, 4, 5])  # rides 23 -> 21 on the trail already
+    for o in trail_options(rg, route, Prefs(carfree=1.0))["options"]:
+        assert _on_path(rg, o, o["tap"]) and _on_path(rg, o, o["entry"])
+        if o["near"] == "right here":
+            assert o["tap"] == o["entry"]
+
+
+def test_option_note_reads_cleanly(dead_end):
+    from quietloops.explain import explain_route
+
+    rg = dead_end
+    route = _route(rg, [1, 2, 3, 4, 5])
+    opts = trail_options(rg, route, Prefs(carfree=0.5))["options"]
+    notes = explain_route(rg, route, Prefs(), options=opts)["notes"]
+    texts = [n["text"] for n in notes if n["kind"] == "trail_option"]
+    assert len(texts) == 1 and texts[0].endswith(
+        "Car-free option: the Spur Trail is right here; see Car-free options"
+    )
+    assert "here here" not in texts[0]
+
+
+def _spur(settings, cfg, surface="asphalt", **extra):
+    nodes, edges = _line(
+        {21: (1000.0, 700.0)},
+        [{"u": 3, "v": 21, "highway": "cycleway", "surface": surface, "name": "Spur", **extra}],
+        busy=False,
+    )
+    return build_graph(settings, nodes, edges, home=1, cfg=cfg)
+
+
+def test_avoid_unpaved_drops_gravel_tap_ins(settings, cfg):
+    rg = _spur(settings, cfg, surface="gravel")
+    route = _route(rg, [1, 2, 3, 4, 5])
+    plain = trail_options(rg, route, Prefs(carfree=0.5))["options"]
+    assert plain and plain[0]["unpaved_added_mi"] > 0.5
+    assert "mi unpaved" in plain[0]["text"]
+    avoid = trail_options(rg, route, Prefs(carfree=0.5, avoid_unpaved=True))
+    assert avoid["options"] == []
+
+
+def test_stress_cap_rejects_a_tap_in_that_adds_busy_road(settings, cfg):
+    nodes, edges = _line(
+        {11: (500.0, 100.0), 13: (1500.0, 100.0)},
+        [
+            {"u": 2, "v": 11, "name": "Busy Link", "lts": 3},
+            {"u": 4, "v": 13, "name": "Link 3"},
+            {"u": 11, "v": 13, "highway": "cycleway", "surface": "asphalt", "name": "River Path"},
+        ],
+        busy=False,
+    )
+    rg = build_graph(settings, nodes, edges, home=1, cfg=cfg)
+    route = _route(rg, [1, 2, 3, 4, 5])
+    opts = trail_options(rg, route, Prefs(carfree=0.5))["options"]
+    thru = [o for o in opts if o["kind"] == "through"]
+    assert thru and thru[0]["lts34_net_mi"] > 0
+    assert "adds 0.1 mi of busy road (LTS 3-4)" in thru[0]["text"]
+    capped = trail_options(rg, route, Prefs(carfree=0.5, stress_cap=2))["options"]
+    assert not [o for o in capped if "Busy Link" in str(o["path"]) or o["lts34_net_mi"] > 0]
+
+
+def test_a_little_unverified_access_is_flagged(settings, cfg):
+    nodes, edges = _line(
+        {11: (500.0, 100.0), 12: (1350.0, 100.0), 13: (1500.0, 100.0)},
+        [
+            {"u": 2, "v": 11, "name": "Link 1"},
+            {"u": 4, "v": 13, "name": "Link 3"},
+            {"u": 11, "v": 12, "highway": "cycleway", "surface": "asphalt", "name": "River Path"},
+            {"u": 12, "v": 13, "highway": "path", "surface": "gravel", "name": "River Path"},
+        ],
+    )
+    rg = build_graph(settings, nodes, edges, home=1, cfg=cfg)
+    route = _route(rg, [1, 2, 3, 4, 5])
+    o = next(o for o in trail_options(rg, route, Prefs(carfree=0.5))["options"])
+    assert o["unverified"] and o["unverified_mi"] == pytest.approx(150 / MILE_M, abs=0.01)
+    assert "0.1 mi with bike access not confirmed" in o["text"]
+
+
+def test_out_and_back_on_a_sidepath_is_not_offered(settings, cfg):
+    def graph(dy):
+        nodes = {1: (0.0, 0.0), 2: (500.0, 0.0), 3: (1000.0, 0.0), 4: (2000.0, 0.0)}
+        nodes.update({31: (1000.0, dy), 32: (1500.0, dy)})
+        edges = [
+            {"u": 1, "v": 2, "lts": 2},
+            {"u": 2, "v": 3, "lts": 2},
+            {"u": 3, "v": 4, "lts": 2, "name": "Main Road"},
+            {"u": 3, "v": 31, "highway": "cycleway", "surface": "asphalt", "name": "Walk Path"},
+            {"u": 31, "v": 32, "highway": "cycleway", "surface": "asphalt", "name": "Walk Path"},
+        ]
+        return build_graph(settings, nodes, edges, home=1, cfg=cfg)
+
+    for dy, offered in ((15.0, False), (300.0, True)):
+        rg = graph(dy)
+        route = _route(rg, [1, 2, 3, 4])
+        opts = trail_options(rg, route, Prefs(carfree=1.0))["options"]
+        assert bool([o for o in opts if o["kind"] == "out_and_back"]) is offered, (dy, opts)
+
+
+def test_time_cap_hit_says_not_finished_instead_of_nearest(parallel, cfg):
+    import copy
+
+    rg = parallel
+    route = _route(rg, [1, 2, 3, 4, 5])
+    c2 = copy.deepcopy(cfg)
+    c2["suggest"]["time_cap_s"] = -1.0
+    res = trail_options(rg, route, Prefs(carfree=0.5), cfg=c2)
+    assert res["partial"] and res["options"] == [] and res["nearest"] is None
+    assert "not finished" in res["note"]
+    assert "partial" not in trail_options(rg, route, Prefs(carfree=0.5))
+
+
+def test_nearest_never_names_a_path_the_route_touches(settings, cfg):
+    nodes, edges = _line(
+        {21: (500.0, 450.0)},
+        [{"u": 2, "v": 21, "highway": "cycleway", "surface": "asphalt", "name": "Stub Path"}],
+        busy=False,
+    )
+    rg = build_graph(settings, nodes, edges, home=1, cfg=cfg)
+    res = trail_options(rg, _route(rg, [1, 2, 3, 4, 5]), Prefs(carfree=0.5))
+    assert res["options"] == []
+    assert res["nearest"] is None or res["nearest"]["trail"] != "Stub Path"
+
+
+def test_turnaround_note_on_a_short_differently_named_end_edge(settings, cfg):
+    from quietloops.explain import explain_route
+
+    nodes, edges = _line(
+        {21: (1000.0, 700.0), 22: (1000.0, 714.0)},
+        [
+            {"u": 3, "v": 21, "highway": "cycleway", "surface": "asphalt", "name": "Spur Trail"},
+            {
+                "u": 21,
+                "v": 22,
+                "highway": "cycleway",
+                "surface": "asphalt",
+                "name": "Spur Trail Phase 1",
+            },
+        ],
+        busy=False,
+    )
+    rg = build_graph(settings, nodes, edges, home=1, cfg=cfg)
+    r = _route(rg, [1, 2, 3, 21, 22, 21, 3, 4, 5])
+    runs = r.extra["trails"]
+    assert len(runs) == 1 and runs[0]["miles"] == pytest.approx(1428 / MILE_M, abs=0.01)
+    notes = [n for n in explain_route(rg, r, Prefs())["notes"] if n["kind"] == "carfree"]
+    assert len(notes) == 1 and "turn around at the end" in notes[0]["text"]
+
+
+def test_credit_counts_a_path_at_most_twice(dead_end):
+    from quietloops.carfree import credit_miles
+
+    rg = dead_end
+    once = _route(rg, [1, 2, 3, 21, 3, 4, 5])
+    twice = _route(rg, [1, 2, 3, 21, 3, 21, 3, 4, 5])
+    assert twice.extra["carfree_miles"] == pytest.approx(2 * once.extra["carfree_miles"])
+    assert twice.extra["carfree_distinct_miles"] == pytest.approx(700 / MILE_M, abs=0.001)
+    assert twice.extra["carfree_max_passes"] == 4
+    assert credit_miles(rg, twice.edges) == pytest.approx(credit_miles(rg, once.edges))
+
+
+def test_trail_loops_follow_the_chosen_direction(grid):
+    """The grid's only car-free path is south of home: asked for north, no trail loop."""
+    rg = grid
+    north = generate(rg, LoopRequest(distance_mi=5.5, n=5, bearing=0.0), Prefs(carfree=1.0))
+    for c in north:
+        assert not c.get("trail"), c["name"]
+        assert abs(((c["bearing"] - 0.0 + 180) % 360) - 180) <= 60, c["name"]
+    south = generate(rg, LoopRequest(distance_mi=5.5, n=5, bearing=180.0), Prefs(carfree=1.0))
+    assert max(c["carfree_miles"] for c in south) > 1.0
+
+
+def test_reserved_slot_skips_woods_and_stressful_loops():
+    lc = {"reserve_slot": {"min_pref": 1.0, "min_carfree_mi": 0.25}}
+    chosen = [_cand(1.0, 10, 0.0), _cand(2.0, 10, 0.0)]
+    woods = _cand(5.0, 10.2, 1.0)
+    woods[2].extra["excluded_trail_miles"] = 0.2
+    pool = chosen + [woods]
+
+    def ok(c):
+        return float(c[2].extra.get("excluded_trail_miles") or 0.0) <= 0.0
+
+    assert _reserve_carfree_slot(chosen, pool, 10 * MILE_M, 1.0, lc, ok) == chosen
+    # distinct verified miles when the route has them: 1.0 counted but 0.2 distinct
+    twice = _cand(5.0, 10.2, 1.0)
+    twice[2].extra["carfree_distinct_verified_miles"] = 0.2
+    assert _reserve_carfree_slot(chosen, chosen + [twice], 10 * MILE_M, 1.0, lc) == chosen

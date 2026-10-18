@@ -88,6 +88,9 @@ class PrefsIn(BaseModel):
     preferred_eids: list[str] = Field(default_factory=list)
 
 
+NAME_MAX = 120
+
+
 class RouteIn(BaseModel):
     """Either points (snapped and routed) or path (an exact node sequence, e.g. a car-free
     option's "path": every consecutive pair must still be an edge, else 409)."""
@@ -95,7 +98,7 @@ class RouteIn(BaseModel):
     points: list[LatLon] | None = Field(None, min_length=1)  # [[lat, lon], ...] ordered
     path: list[int] | None = Field(None, min_length=2)  # OSM node ids
     protect: list[int] = Field(default_factory=list)  # OSM node ids the route must keep
-    name: str | None = Field(None, max_length=120)
+    name: str | None = None  # cut to NAME_MAX (library names can be long)
     prefs: PrefsIn = Field(default_factory=PrefsIn)
     close_loop: bool = False  # append home at the end (points only)
 
@@ -207,7 +210,7 @@ def route(body: RouteIn) -> dict:
         protect = {rg.node_index[int(n)] for n in body.protect if int(n) in rg.node_index}
         protect &= set(idx)
         r = build_route(rg, edges, prefs, protect=sorted(protect))
-        name = body.name or f"Route {r.distance_mi:.1f} mi"
+        name = (body.name or "").strip()[:NAME_MAX] or f"Route {r.distance_mi:.1f} mi"
     else:
         pts = [(p[0], p[1]) for p in body.points]
         if body.close_loop:

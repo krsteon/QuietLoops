@@ -2,9 +2,10 @@
 generate a 10-mile loop, select the first candidate, exercise manual via-points,
 browse the trails & routes layer (tap a trail, plan a loop through it, open the
 "Open this view in..." sheet), import a GPX of the first loop through the Library tab, match
-it and show its "What to expect" notes, show the car-free options of a manual route (numbered
-markers, dashed preview), apply one and go back, generate 15-mile loops with "Seek out", and
-save screenshots to docs/screenshots/.
+it and show its "What to expect" notes, show the car-free options of a manual route (lettered
+markers, dashed preview), apply one and go back, generate 15-mile loops with "Seek out", use
+the 10-mile "nearest car-free path" hint to plan a loop that rides it, and save screenshots to
+docs/screenshots/.
 
 The server's route library is an empty temporary folder (QUIETLOOPS_LIBRARY_DIR), so the
 committed screenshots never show the rider's own rides and the run never writes into
@@ -182,6 +183,7 @@ def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
     run_browse(page, label)
     run_library(page, label, gpx)
     run_carfree(page, label, home)
+    run_hint(page, label)
     ctx.close()
 
 
@@ -469,6 +471,9 @@ def run_carfree(page: Page, label: str, home: dict) -> None:
     )
     preview = page.evaluate("window.quietloops.map.querySourceFeatures('carfree-preview').length")
     assert markers >= 1 and preview >= 1, (markers, preview)
+    # every option marker on screen can be tapped: not under a map control (zoom / locate)
+    covered = page.evaluate(MARKER_COVER_JS)
+    assert not covered, f"option markers under a map control: {covered}"
     # phones: the marker sits above the bottom sheet, where it can be tapped
     if label == "phone":
         above = page.evaluate(
@@ -531,6 +536,64 @@ def run_carfree(page: Page, label: str, home: dict) -> None:
     print(f"{label}: Seek out 15 mi chips: {chips}")
     capture(page, "12-carfree-seek", label)
     # leave the remembered preference at the default for the next run
+    page.click('#carfree button[data-v="0.5"]')
+
+
+# the option markers whose centre is covered by a map control button (should be none)
+MARKER_COVER_JS = """(() => {
+  const m = window.quietloops.map, r = m.getCanvas().getBoundingClientRect();
+  return m.queryRenderedFeatures({layers: ['carfree-options-circle']}).filter((f) => {
+    const p = m.project(f.geometry.coordinates);
+    const x = p.x + r.left, y = p.y + r.top;
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return false;
+    const el = document.elementFromPoint(x, y);
+    return !!(el && el.closest('.maplibregl-ctrl'));
+  }).map((f) => f.properties.n);
+})()"""
+
+
+def run_hint(page: Page, label: str) -> None:
+    """10-mile Prefer loops: no car-free path fits, so the hint (above the candidates) names
+    the nearest one; "Plan a loop that rides it" must give a loop that rides it."""
+    page.click("#tab-loops")
+    if page.locator("#must-visit-clear").is_visible():
+        page.click("#must-visit-clear")
+    page.click('#carfree button[data-v="0.5"]')
+    page.evaluate(
+        "document.getElementById('distance').value = 10;"
+        "document.getElementById('distance').dispatchEvent(new Event('input'))"
+    )
+    page.click("#generate")
+    page.wait_for_function(
+        "document.getElementById('busy').style.display === 'none'"
+        " && document.querySelectorAll('.cand').length > 0",
+        timeout=120_000,
+    )
+    if not page.locator("#carfree-hint").is_visible():
+        print(f"{label}: 10-mile loops ride a car-free path; no hint to check")
+        return
+    text = page.locator("#carfree-hint-text").text_content()
+    above = page.evaluate(
+        "document.getElementById('carfree-hint').getBoundingClientRect().top"
+        " < document.querySelector('.cand').getBoundingClientRect().top"
+    )
+    assert above, "the car-free hint is below the candidates"
+    page.click("#carfree-hint-plan")
+    page.wait_for_timeout(500)
+    page.wait_for_function(
+        "document.getElementById('busy').style.display === 'none'"
+        " && document.querySelectorAll('.cand').length > 0",
+        timeout=120_000,
+    )
+    page.wait_for_timeout(1200)
+    cands = page.evaluate(
+        "window.quietloops.state.candidates.map(c => [c.name, c.distance_mi, c.carfree_miles])"
+    )
+    assert cands[0][2] >= 0.1, f"the hint's loop does not ride the path: {cands}"
+    print(f"{label}: hint {text!r} -> {cands[:3]}")
+    capture(page, "13-carfree-hint-plan", label)
+    if page.locator("#must-visit-clear").is_visible():
+        page.click("#must-visit-clear")
     page.click('#carfree button[data-v="0.5"]')
 
 

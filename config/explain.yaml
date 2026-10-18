@@ -35,9 +35,10 @@ summary:
 carfree:
   min_length_m: 160
   run: "{trail}: {label}, no cars"
-  unverified: "bike access not confirmed by any source; check signs"
+  unverified: "{mi} mi with bike access not confirmed by any source; check signs"
   sidepath: "path beside {road}: watch driveways and side streets"
   turnaround: "turn around at the end and come back the same way"
+  turnaround_within_m: 200   # a u-turn on a car-free edge this close to a run gets its hint
   summary: "{mi} mi car-free"
   unnamed: "car-free path"
 # trails closed to bikes (agency "no bikes" / permit land, OSM access=permit)
@@ -46,4 +47,5 @@ closed: "uses {mi} mi of a trail closed to bikes: {name} ({reason})"
 woods:
   min_length_m: 100
   text: "{mi} mi on {name}, a woods trail (dirt or unknown surface), not an everyday bike path"
-trail_option: "Car-free option: the {trail} is {near} here; see Car-free options"
+# {near} is a place phrase from carfree.yaml text.near_here / near_away ("right here")
+trail_option: "Car-free option: the {trail} is {near}; see Car-free options"
