@@ -445,3 +445,80 @@ mountain-bike singletrack is out of scope for routing, suggestions and the main 
     trail)", trail_options 170 ms; applied through /route it is 32.31 mi with 0 closed miles.
     Library loops: 3-4 ms each (no network within 800 m). Thresholds in the tests: 15 mi Seek
     >= 2.0 / Prefer >= 1.5 mi verified, trail_options <= 0.5 s, 10-mi Seek /loops <= 15 s.
+66. **Car-free review round (tap-ins).** A three-lens review (correctness, route quality, UX)
+    found 25 issues; all were reproduced on the real graph before fixing. Tap-ins now honour
+    the rider's own limits: with avoid-unpaved the trail legs run on a car-free graph without
+    unpaved edges and a variant may add at most `suggest.avoid_unpaved_max_m` (100 m) of
+    unpaved (before: a 2.1 mi gravel Yellow Trail out-and-back); with a stress cap below 4 no
+    variant adds net road above the cap; a variant that adds LTS 3-4 says so ("adds 0.1 mi of
+    busy road", "+0.1 mi LTS 3-4"); gained unpaved >= 160 m is named. Out-and-backs on
+    mostly-sidepath stretches are not offered and a mostly-sidepath through variant must remove
+    LTS 3-4 riding (a sidewalk beside Boulevard is only worth it instead of Boulevard).
+    Unverified access is flagged from 100 m (`unverified_flag_m`, options and route runs) with
+    the miles in the text, not only when it is a majority. The marker (`tap`) is where the
+    variant leaves the route ("At mile N"); `entry` is the first trail node the pruned variant
+    actually rides and "right here / N mi away by road" is measured to it (before: 6 of 120
+    fuzzed options had a marker up to 617 m off the variant). The 0.3 s wall-clock cap made
+    options depend on server load (2 of 15 identical requests got none, `make screenshot`
+    failed); `max_windows` now bounds the work and `time_cap_s` 2.0 is a safety net that
+    returns `partial: true` and a "not finished" note instead of a misleading nearest line.
+    Measured 168-181 ms for the 30-mile manual route; 340 fuzzed routes: mean 0.25 s, max
+    0.82 s under load. The nearest fallback never names a network the route touches.
+67. **A path earns credit for at most two passes.** The 15-mi Seek out headline ("4.6 mi
+    car-free") was 1.17 mi of the Highlands Rail Trail ridden four times (chain [b, a, b]).
+    `credit_miles` caps each edge at `loops.max_credit_passes` (2); route stats add
+    `carfree_distinct_miles`, `carfree_distinct_verified_miles` and `carfree_max_passes`;
+    trail loops may not ride a car-free edge more than twice; the reasons say "2.3 mi
+    car-free on Highlands Rail Trail (bike path), 1.2 mi of path out and back". The anchor
+    stretch via now goes off the chain's last trail node (off b after coming back to a sent
+    the rider along the trail a third time). Trail candidates stretched by the generic
+    stretch pass stay trail candidates (whole chain, guard, woods-free weights). carfree_miles
+    itself still counts every pass: it is what the rider rides.
+68. **Trail loops respect direction, woods and LTS 4.** With a chosen bearing, networks whose
+    entry lies more than `anchors.max_bearing_off_deg` (60: one 30-degree step plus the 30
+    the plain loops' via-points already spread) from it are skipped, also in the reserved
+    slot; 45 would have dropped the Highlands Rail Trail (entry at 44 deg) for an E request,
+    where no plain loop reaches the window either. Trail chains route with woods trails
+    x1e6 and are rejected above 0.05 woods miles or with any closed mile (18 mi E Seek out
+    #1 rode 1.78 mi of Posts Brook Trail). The stress guard checks LTS 4 on its own and is
+    stricter for Prefer: LTS 3-4 <= quietest plain in-window + {prefer 1.0, seek 1.5} mi and
+    LTS 4 <= + {prefer 0.5, seek 2.5} mi. So the default Prefer no longer offers the 15-mi
+    Highlands loop (3.27 mi LTS 4 on Union Avenue against 1.08 for Miller Road); the test
+    that pinned Prefer >= 1.5 car-free now pins the guard instead. The Seek out reserved
+    slot needs distinct verified miles, no woods or closed miles, the stress guard and the
+    direction: better empty than a White Trail loop.
+69. **Classification fixes from the review.** OSM packed + agency rough -> rough unless a
+    cycleway, a corridor name or a bike route vouches (`agency_rougher_wins`); cobblestone /
+    unhewn_cobblestone are rough. Changed 3.2 mi within the graph (Yellow Trail 0.99, White's
+    Road 0.69 + connector 0.47, Skylands Trail 0.66, Birchwood Loop 0.38 -> class -1). A
+    class-3 network with fewer than `dead_end_cls3_min_access` (2) road accesses that touches
+    woods or closed trails is not indexed (`Component.indexed`): Rye Cliff Road (only access
+    Skyline Drive, LTS 4), Chicken House Road/Manor Trail, Old Jungle Habitat Entrance and an
+    unnamed 0.6 mi track off Green Pond Road; 17 networks stay indexed.
+70. **Wording and UI.** "by quiet roads" only when the way there has < 0.1 mi LTS 3-4;
+    otherwise "Nearest car-free path: Highlands Rail Trail, 4.9 mi away by road (1.8 mi on
+    busy roads, mostly Union Avenue (CR 511))"; the UI shows the server's text. The hint sits
+    above the candidates and its button ("Plan a loop that rides it") sets Seek out (shown,
+    not remembered) and the distance to ceil(2 x road miles + 2 x min(trail, 2 mi)) with the
+    access point as must-visit: 14 mi gives "NE 14.0 mi loop via Highlands Rail Trail" with
+    1.4 mi car-free (a single must-visit at Prefer rode 0 mi of it). Option markers and card
+    badges are letters (A, B, C), not digits like the via-points; overlap with via markers is
+    not resolved beyond that. The phone fit pads right by the control column + 14 px and the
+    screenshot script asserts no option marker centre is under a map control. "Car-free
+    option: the X is right here; see Car-free options" (was "right here here"). The applied
+    name uses the new distance; /route cuts names to 120 characters instead of a 422 (the
+    old test expected 422); list-type error details are formatted. A stress-limit or car-free
+    change that reroutes over an applied version says so in a toast. Turnaround hints are
+    found over the whole route and runs merge name variants ("Phase 1") and gaps <= 60 m.
+71. **Measured after the review round** (2026-10-18). Off / Prefer / Seek, 5/10/15 mi:
+    5 mi #1 "NW 5.1 mi loop via Myrtle Avenue" all three, no car-free, ~6.4 s; 10 mi #1 "N
+    10.5 mi loop via Star Lake Road" all three, 1.4-1.7 s, hint as in 70; 15 mi #1 "NW 15.2
+    mi loop via Hearthstone Drive" all three (2.4 / 2.8 / 4.0 s), Seek out adds "NE 14.5 mi
+    loop via Highlands Rail Trail" 2.35 mi car-free (1.17 distinct, 2 passes, LTS 3-4 3.72,
+    LTS 4 3.27); every candidate 0 woods / 0 closed miles. Sweep 8/12/18/25/35 mi x N/E/S/W
+    at Prefer and Seek: no candidate more than 60 deg off, no trail candidate with woods or a
+    third pass; plain loops still carry woods at 25 mi SW (Stonybrook Road 0.23 mi) and 35 mi
+    N (Glenwild Avenue 0.69 mi), as with Off (not changed here). Manual route home ->
+    (40.965, -74.30) -> (40.975, -74.28) -> home: Pompton Valley out-and-back (+2.1 mi, 2.1
+    car-free, applied 32.31 mi, 0 closed) and Morris Canal Greenway (+0.9 mi, 0.9 mi
+    unverified, now flagged), trail_options 168-181 ms.

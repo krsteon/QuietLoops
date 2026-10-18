@@ -99,7 +99,7 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   in view). Map credits follow the layers drawn: a full line on desktop, the (i) button above
   the bottom sheet on phones. The trail card is panned fully into view (edges and sheet);
   "Plan a loop through here" scrolls the Loops sheet to the "Through:" chip and candidates.
-- **Car-free paths** (`carfree.py`, `config/carfree.yaml`, DECISIONS 56–65): every routable
+- **Car-free paths** (`carfree.py`, `config/carfree.yaml`, DECISIONS 56–71): every routable
   edge is classed from OSM tags plus agency trail data (12 m conflation, pieces of a trail
   counted together): -2 closed to bikes (agency no / permit, access=permit: x1000, reported as
   "no_bikes" violations and a red "closed" note; 107.8 mi within 10 mi, e.g. the Norvin Green
@@ -110,18 +110,26 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   / 3. Route stats carry closed / woods / car-free miles, car-free runs ("Highlands Rail
   Trail: bike path, no cars" notes) and the node path. Loop panel "Car-free paths: Off /
   Prefer / Seek out" (default Prefer): discounts verified car-free paths, rewards car-free
-  miles in the ranking and routes trail-anchored loops (through and out and back along the
-  trail); 15-mi Seek out finds "NE 15.3 mi loop via Highlands Rail Trail" with 4.6 mi
-  car-free (Prefer 2.8 mi). Every route (generated, manual, matched library track, an
+  miles in the ranking (each path credited for at most two passes) and routes trail-anchored
+  loops (through and out and back along the trail; within 60 deg of a chosen direction, no
+  woods trails, no third pass, LTS 4 guarded on its own, stricter at Prefer); 15-mi Seek
+  out finds "NE 14.5 mi loop via Highlands Rail Trail" with 2.35 mi car-free (1.17 mi of
+  path out and back); at Prefer that loop's 3.3 mi of LTS 4 keeps it out. Every route (generated, manual, matched library track, an
   applied variant) gets **car-free options**: through or out-and-back variants onto a nearby
   network, judged by net stress ("At mile 12.0 the Pompton Valley Rail Trail (bike path) is
   right here: this version adds 2.1 mi and rides 2.1 mi more car-free (out and back on the
-  trail)"), shown above What to expect with numbered teal map markers, a dashed preview and
+  trail)"), shown above What to expect with lettered teal map markers (where the variant
+  leaves the route), a dashed preview and
   "Use this version" (POST /route with the exact node path, re-validated: 409 when stale;
-  "Back to original" restores the route without a request). Without options: the nearest
-  network by quiet roads and "Plan a loop through it"; /loops gets the same hint when no
-  candidate rides any car-free path (5 and 10 mi from home today: Highlands Rail Trail,
-  4.9 mi by quiet roads). 170 ms for a 30-mile route, 3-4 ms when nothing is near.
+  "Back to original" restores the route without a request). Tap-ins honour avoid-unpaved and
+  the stress cap, skip out-and-backs on sidepaths, flag >= 100 m of unverified access with
+  its miles and name added busy road. Without options: the nearest network by road ("4.9 mi
+  away by road (1.8 mi on busy roads, mostly Union Avenue (CR 511))", "by quiet roads" only
+  when it is) and "Plan a loop that rides it" (Seek out, a long-enough distance, the access
+  point as must-visit: 14 mi gives "NE 14.0 mi loop via Highlands Rail Trail", 1.4 mi
+  car-free); /loops shows the same hint above the candidates when none rides a car-free
+  path (5 and 10 mi today). 170-180 ms for a 30-mile route, work-bounded (a 2 s safety cap
+  returns "not finished"). Dead-end class-3 tracks into the woods are not offered.
 - **Route library + "What to expect"** (`library.py`, `matching.py`, `explain.py`): import GPX,
   FIT, TCX, KML/KMZ, .gz, zips and the Strava archive (cycling activity types only) into
   `data/library/` (gitignored, deduped by sha256), from the CLI (`make import`) or the UI
@@ -144,7 +152,12 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   (raw body + `?filename=`, 60 MB cap), `POST /library/import-url`, `GET /library`,
   `GET|DELETE /library/{id}`, `POST /library/{id}/match` (503 without a graph); `/route` and
   `/loops` responses carry `explain`.
-- **Tests** (`make check`, 242 passed, 1 skipped): car-free classifier table, conflation
+- **Tests** (`make check`, 261 passed, 1 skipped): car-free review round (tap / entry /
+  turnaround on the path, avoid-unpaved, stress cap, unverified flag, sidepath out-and-back,
+  time-cap "not finished", nearest never a touched network, turnaround note on a renamed end
+  edge, two-pass credit, loop direction, reserved slot guard, agency-rough and cobblestone,
+  dead-end class-3 not indexed, long /route names cut, real-graph direction / woods / Prefer
+  LTS 4 guard / busy nearest wording); car-free classifier table, conflation
   (40 % cover, roads never closed, restricted beats yes, split agency pieces, yield rule),
   sidepaths, components without road access, weights (woods x10 only at carfree 0, closed
   x1000, no discount for banned / user-banned / unverified, avoid-unpaved x4, prefer = min,
@@ -174,8 +187,10 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   bans/speed/out-and-back/dedupe/must-visit), GPX round-trip, track matcher, API endpoints
   (incl. 422 on bad input). Fixture map-match tests skip because `fixtures/` is empty here.
 - **Screenshots** (`make screenshot`): 10-carfree-option (phone + desktop: the manual route
-  above with its options block, numbered markers and dashed preview; asserts >= 1 option, a
-  marker above the phone sheet), 11-carfree-applied (desktop: distance changes, "Back to
+  above with its options block, lettered markers and dashed preview; asserts >= 1 option, a
+  marker above the phone sheet, no marker under a map control), 13-carfree-hint-plan (phone +
+  desktop: the 10-mile hint is above the candidates and its button gives a loop that rides
+  the path), 11-carfree-applied (desktop: distance changes, "Back to
   original" restores it), 12-carfree-seek (desktop: 15 mi Seek out shows a "mi car-free"
   chip); the trail card's close button is hit-tested clear of the map buttons and the phone
   legend clear of them; 01-04 as before, plus 05 trails browse, 06 trail card,
@@ -194,9 +209,12 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
 
 ## What is missing / stubbed
 
-- Car-free generator only reaches a trail from about 15 mi: nothing everyday fits a 5- or
-  10-mile loop from home (Highlands Rail Trail 4.9 mi away by quiet roads, Pompton Valley
-  Rail Trail 11.6 mi); those requests show the honest hint instead.
+- Car-free generator only reaches a trail from about 15 mi (Seek out): nothing everyday fits
+  a 5- or 10-mile loop from home (Highlands Rail Trail 4.9 mi by road with 1.8 mi on Union
+  Avenue / Main Street, Pompton Valley Rail Trail 11.6 mi); those requests show the hint.
+- Plain (non-trail) loops can still carry short woods-trail stretches at 25-35 mi (Stonybrook
+  Road 0.23 mi, Glenwild Avenue 0.69 mi), as with Off; option markers can still sit under a
+  via-point marker (letters vs digits tell them apart).
 - Tap-in options are not offered on imported tracks with match gaps (v1), and agency-only
   trail pieces (not in OSM) are never routed on.
 - The stress map still draws closed and woods trails as green LTS 1 lines; the route card
