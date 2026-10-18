@@ -10,8 +10,12 @@ py -3.12 -m venv .venv && .venv/Scripts/python -m pip install -e ".[dev]"   # on
 make build        # downloads NJ PBF + two USGS 3DEP tiles into data/raw (cached), builds data/derived (~2.5 min),
                   # then the trail/route layers (a layers failure only logs a warning)
 make layers       # rebuild data/derived/layers.geojson only (~6 s cached); REFRESH=1 re-downloads sources
+                  # (build and layers also write data/derived/carfree.json, the car-free classes)
+make carfree      # car-free report: miles by class / reason within 5 and 10 mi, top networks,
+                  # closed miles by reason, agency "no" that yielded to OSM
 make check        # pytest + ruff, must exit 0
-make demo         # ranked 10-mile loop candidates from home
+make demo         # ranked 10-mile loop candidates from home (car-free miles + trail options per
+                  # candidate; `quietloops loops --carfree 0|0.5|1`, default 0.5 = Prefer)
 make serve        # web UI on http://localhost:8000 (open from the phone over Tailscale)
 make import FILES="ride.gpx export_123.zip"   # GPX/FIT/TCX/KML, folders, Strava archive -> data/library
 make library      # list imported routes; `quietloops explain <id>` prints its What to expect
@@ -23,6 +27,8 @@ User road bans/preferences from the UI: `config/user_prefs.json`.
 Trail/route sources and overlays: `config/layers.yaml`; bike-use overrides:
 `config/layer_overrides.yaml`; "Open this view in..." links: `config/linkouts.yaml`.
 Route library / matching: `config/library.yaml`; explanation thresholds: `config/explain.yaml`.
+Car-free classes, routing discounts, loop bonus and tap-in thresholds / wording:
+`config/carfree.yaml` (per-way fixes go in its `overrides`).
 Optional Ride with GPS connector: copy `config/secrets.example.toml` to `config/secrets.toml`
 (gitignored) and add your own API key + auth token; without it RWGPS links become bookmarks.
 
@@ -33,13 +39,15 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
 ## What works
 
 - **Phase 1 — data + stress map**: pyrosm reads the Geofabrik NJ extract inside home ± 10 mi
-  (works up to 25), osmnx simplification, LTS 1–4 per edge from a YAML rule table, penalty
+  (works up to 25), osmnx simplification (access, MTB / hiking grade and trail-state tags
+  kept and split on, so a rail-trail never merges into singletrack), LTS 1–4 per edge from a YAML rule table, penalty
   weights (LTS ×1/1.15/2.5/6, bans ×1000), bans matched by polygon + name (Hamburg Tpk,
   42 directed edges) and by ref (NJ 23, 490 edges), elevation from USGS 3DEP 1/3" tiles
   (per-vertex, gain/loss/max grade per edge, geometry oriented u->v), one-way streets
   honoured (`oneway`, `oneway:bicycle`), few-metre banned stubs at intersections kept as
   crossings, `data/derived/stress.geojson` export, `quietloops stats`. 10-mile radius:
-  45.5k nodes, 104.6k routable directed edges, build ~2.3 min.
+  45,564 nodes, 110,585 edges (104,675 routable directed), `make build` ~1 min here with
+  cached elevation (48 s graph + 6 s layers).
 - **Phase 2 — routing + loops**: Dijkstra on scipy CSR with per-request weights (hill
   tolerance, stress cap, user bans/preferences, re-use penalty); input points snap to the
   nearest routable edge; ordered via-points; route
@@ -91,6 +99,29 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   in view). Map credits follow the layers drawn: a full line on desktop, the (i) button above
   the bottom sheet on phones. The trail card is panned fully into view (edges and sheet);
   "Plan a loop through here" scrolls the Loops sheet to the "Through:" chip and candidates.
+- **Car-free paths** (`carfree.py`, `config/carfree.yaml`, DECISIONS 56–65): every routable
+  edge is classed from OSM tags plus agency trail data (12 m conflation, pieces of a trail
+  counted together): -2 closed to bikes (agency no / permit, access=permit: x1000, reported as
+  "no_bikes" violations and a red "closed" note; 107.8 mi within 10 mi, e.g. the Norvin Green
+  hiking trails the old 15-mi loop rode), -1 woods / MTB / hiking singletrack (always x10,
+  never a via, "woods trail" note), 1 bike path, 2 shared bikes + walking, 3 other car-free
+  (firm tracks, park roads closed to cars, sidepaths beside roads with traffic). Unverified
+  bike access is flagged and never rewarded. Within 10 mi: 8.5 / 8.4 / 10.5 mi of class 1 / 2
+  / 3. Route stats carry closed / woods / car-free miles, car-free runs ("Highlands Rail
+  Trail: bike path, no cars" notes) and the node path. Loop panel "Car-free paths: Off /
+  Prefer / Seek out" (default Prefer): discounts verified car-free paths, rewards car-free
+  miles in the ranking and routes trail-anchored loops (through and out and back along the
+  trail); 15-mi Seek out finds "NE 15.3 mi loop via Highlands Rail Trail" with 4.6 mi
+  car-free (Prefer 2.8 mi). Every route (generated, manual, matched library track, an
+  applied variant) gets **car-free options**: through or out-and-back variants onto a nearby
+  network, judged by net stress ("At mile 12.0 the Pompton Valley Rail Trail (bike path) is
+  right here: this version adds 2.1 mi and rides 2.1 mi more car-free (out and back on the
+  trail)"), shown above What to expect with numbered teal map markers, a dashed preview and
+  "Use this version" (POST /route with the exact node path, re-validated: 409 when stale;
+  "Back to original" restores the route without a request). Without options: the nearest
+  network by quiet roads and "Plan a loop through it"; /loops gets the same hint when no
+  candidate rides any car-free path (5 and 10 mi from home today: Highlands Rail Trail,
+  4.9 mi by quiet roads). 170 ms for a 30-mile route, 3-4 ms when nothing is near.
 - **Route library + "What to expect"** (`library.py`, `matching.py`, `explain.py`): import GPX,
   FIT, TCX, KML/KMZ, .gz, zips and the Strava archive (cycling activity types only) into
   `data/library/` (gitignored, deduped by sha256), from the CLI (`make import`) or the UI
@@ -113,7 +144,19 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   (raw body + `?filename=`, 60 MB cap), `POST /library/import-url`, `GET /library`,
   `GET|DELETE /library/{id}`, `POST /library/{id}/match` (503 without a graph); `/route` and
   `/loops` responses carry `explain`.
-- **Tests** (`make check`, 162 passed, 1 skipped): library parsers (GPX segments, TCX
+- **Tests** (`make check`, 242 passed, 1 skipped): car-free classifier table, conflation
+  (40 % cover, roads never closed, restricted beats yes, split agency pieces, yield rule),
+  sidepaths, components without road access, weights (woods x10 only at carfree 0, closed
+  x1000, no discount for banned / user-banned / unverified, avoid-unpaved x4, prefer = min,
+  0.5 floor, good vias), closed / woods / car-free notes; suggestions on synthetic graphs
+  (through numbers, dead-end out-and-back with u-turn, prune guard, no new banned / closed /
+  woods edge, protected vias, gaps note, -15 % cap, net LTS 4 rejected, dedupe, nearest by
+  network distance); generator on a synthetic grid (Seek uses the path, Off does not, woods /
+  closed paths never used, reserved slot); API (/route by path, 409 / 422, carfree range,
+  /loops fields, /edge carfree); real-graph acceptance (`slow` marker: 0 closed miles in
+  default loops, Posts Brook Trail closed or woods, rail-trails class 1, Jungle Habitat never
+  indexed, 15-mi Seek / Prefer car-free, 10-mi hint, 5-mi nearest, Pompton Valley option and
+  its /route round trip, speed, GPX re-match keeps the option trails). Earlier: library parsers (GPX segments, TCX
   whitespace / missing positions, an in-test FIT encoder, KML/KMZ, gz, zips), dedupe, Strava
   archive filtering, links (RWGPS without a key, with a fake connector, other sites never
   fetched), /library API (size cap, 422, 503 without graph, browse bbox), explain notes on a
@@ -130,7 +173,12 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   (crossing without violation, via order, stats, user bans, stress cap), loops (count/window/
   bans/speed/out-and-back/dedupe/must-visit), GPX round-trip, track matcher, API endpoints
   (incl. 422 on bad input). Fixture map-match tests skip because `fixtures/` is empty here.
-- **Screenshots** (`make screenshot`): 01-04 as before, plus 05 trails browse, 06 trail card,
+- **Screenshots** (`make screenshot`): 10-carfree-option (phone + desktop: the manual route
+  above with its options block, numbered markers and dashed preview; asserts >= 1 option, a
+  marker above the phone sheet), 11-carfree-applied (desktop: distance changes, "Back to
+  original" restores it), 12-carfree-seek (desktop: 15 mi Seek out shows a "mi car-free"
+  chip); the trail card's close button is hit-tested clear of the map buttons and the phone
+  legend clear of them; 01-04 as before, plus 05 trails browse, 06 trail card,
   07 loop through a tapped trail, 08 "Open this view in..." sheet, phone and desktop; the
   script asserts trail features rendered and every link placeholder was filled, the trail
   card is not clipped, trails are hidden on the Loops tab, the "Through:" chip is in view,
@@ -145,6 +193,14 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   medium/low ones were fixed and adversarially re-verified (see DECISIONS.md 20–22).
 
 ## What is missing / stubbed
+
+- Car-free generator only reaches a trail from about 15 mi: nothing everyday fits a 5- or
+  10-mile loop from home (Highlands Rail Trail 4.9 mi away by quiet roads, Pompton Valley
+  Rail Trail 11.6 mi); those requests show the honest hint instead.
+- Tap-in options are not offered on imported tracks with match gaps (v1), and agency-only
+  trail pieces (not in OSM) are never routed on.
+- The stress map still draws closed and woods trails as green LTS 1 lines; the route card
+  and What to expect say what they are.
 
 - Library dedupe is by file bytes: the same ride exported by two apps is two entries.
 - Matching honours one-way streets (riding against one shows as a detour / lower quality) and
@@ -178,19 +234,34 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
 
 ## Next five steps
 
-1. "Roads I know": mark edges ridden in `own_ride` library entries (the matcher already gives
-   them) as a layer and an optional routing preference; name the browse-layer trails an
-   imported track uses in What to expect; geometric near-duplicate detection on import.
-2. Serve the stress layer as vector tiles (tippecanoe/PMTiles) or split by zoom so the phone
+1. Ride the car-free options with the rider (Pompton Valley out-and-back, the 15-mile
+   Highlands Rail Trail loop) and tune `config/carfree.yaml` (`rank_bonus`, discounts, the
+   tap-in caps); add `overrides` for any trail the classes get wrong.
+2. Stress-map styling for closed (-2) and woods (-1) trails so the map agrees with the route
+   card (today they draw as green LTS 1).
+3. "Roads I know": mark edges ridden in `own_ride` library entries (the matcher already gives
+   them) as a layer and an optional routing preference; name the car-free paths an imported
+   track uses in What to expect; geometric near-duplicate detection on import.
+4. Serve the stress layer as vector tiles (tippecanoe/PMTiles) or split by zoom so the phone
    loads in <2 s; add Protomaps PMTiles basemap for offline use (and local glyphs).
-3. Loop generator: honour far must-visit points closer to the target distance (place the
-   other vias relative to the must-visit point rather than home); penalize left turns onto
-   LTS 3-4 and count only true major-road crossings.
-4. Copy the seven `butler-loop-*.gpx` rides into `fixtures/` and run `make check`; tune
-   `config/lts_rules.yaml` / `bans.geojson` from any failures. Expose `morning_commute` and
-   `avoid_unpaved` in the UI; NJDOT AADT join (Phase 4.1).
-5. Browse layers: snap trail endpoints to the graph so bike-legal trails (yes) can become
-   routable connectors, and add a "refresh if older than N days" option for the cached
-   sources.
+5. Copy the seven `butler-loop-*.gpx` rides into `fixtures/` and run `make check`; tune
+   `config/lts_rules.yaml` / `bans.geojson` from any failures; loop generator: honour far
+   must-visit points closer to the target distance.
+
+Later (listed, nothing built):
+
+- **MTB destinations**: a separate drive-to feature reusing the excluded clusters (Jungle
+  Habitat, Ramapo, Wawayanda); mountain-bike singletrack stays out of routing and the loop UI.
+- Stress map styling for excluded and closed trails (today they draw as green LTS 1).
+- Safe snapping of agency-only everyday pieces: Morris Canal Greenway (1.06 + 0.58 mi), West
+  Morris Greenway (2.24 mi), Franklin Lakes Park paths, Rocky Mountain Connector.
+- Per-way override UI (Oreland Rail Trail, Former Wharton & Northern, Pequannock Aquatic Park
+  Trail); `config/carfree.yaml` overrides work today.
+- Trail options on routes with match gaps; a `POST /route/trail-options` re-query endpoint.
+- Counting driveways on sidepaths.
+- 20-mile-plus out-and-backs to the Pompton Valley Rail Trail.
+- Check whether the River Drive pocket (40.9814, -74.2987) is an OSM connectivity gap.
+- Patriots' Path and the West Essex Trail (outside the 10-mile radius).
+- Tuning `rank_bonus` and the discounts from the rider's feedback.
 
 Future option (logged, not planned for this run): GraphHopper/Docker for routing.

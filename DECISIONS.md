@@ -342,3 +342,106 @@ Review fixes for the route library / explain round:
     longitude when the view still crosses the antimeridian after wrapping (world zoom only).
     The Playwright script hit-tests the card's close button, checks the legend against the
     map buttons and checks a crossing view.
+
+Car-free trail tap-ins and trail-seeking loops (spec: everyday car-free riding from the door;
+mountain-bike singletrack is out of scope for routing, suggestions and the main UI):
+
+56. **Trails closed to bikes are closed in routing.** Agency trail lines (NJDEP, NJ State Park
+    Service, MCPC, USGS in layers.geojson) are conflated onto OSM off-road edges with a 12 m
+    buffer in EPSG:32618; agency data splits one trail into many short pieces, so pieces with
+    the same bike status count together (an edge is covered when >= 60 % of it lies in their
+    union; when no single status reaches 60 % but all together do, the largest share stands
+    for the edge). Agency no / restricted and OSM access=permit/no/private without a
+    bike-legal bicycle tag make an edge class -2: x1000 in the base weight, in `banned`, and
+    reported as `{"ban": "no_bikes", "reason": "Norvin Green State Forest: no bikes"}` with a
+    high "closed" note. Roads are never closed by conflation. Measured within 10 mi: 107.8 mi
+    closed (agency no 69.0, access=permit 20.8, Pequannock permit land 18.1); whole graph by
+    reason: access=permit 33.5, Norvin Green 27.0, Pequannock Watershed 23.3, Wildcat Ridge
+    8.9, Long Pond Ironworks 7.6 mi... Default 5/10/15-mi loops now ride 0.00 closed miles.
+    YAML 1.1 reads bare yes / no as booleans, which silently disabled every "no" rule on the
+    first run; the config quotes them and the loader turns stray booleans back into strings.
+57. **Woods trails are "not everyday".** Untagged or rough-surface paths, singletrack and
+    MTB / hiking-graded, informal, bad-visibility or bad-smoothness paths, grade 3-5 tracks
+    and JORBA-operated trails are class -1: x10 in every weight whatever the preference,
+    never discounted, never a via-point (good_idx counts only LTS <= 2 edges with class >= 0)
+    and scored 10 per mile in the loop ranking ("X mi on woods trails"). A woods link under
+    60 m with roads at both ends is a connector (class 0). Within 10 mi: 326 mi class -1
+    (rough 124, unknown surface 114, JORBA 37, informal 34). After the change the default
+    15-mi #1 is "NW 15.2 mi loop via Hearthstone Drive" (LTS 3-4 2.71 mi, 0.00 woods) and the
+    mean distance error over the 15 default 5/10/15-mi candidates is 4.1 %; the spec's
+    before/after (2.41 -> 2.84 mi, 2.8 -> 3.4 %) came from the prototype and was not re-run on
+    the old code.
+58. **Car-free classes.** 1 bike-only (cycleway; path with bicycle=designated and no foot
+    access), 2 shared bikes + walking (bike-legal path / footway / pedestrian / bridleway, a
+    rail-trail / greenway name, or a bicycle route relation lcn/rcn/ncn), 3 other bike-legal
+    car-free (firm tracks, park roads closed to cars, firm paths with no bike tag, sidepaths).
+    `bicycle=designated` alone is not everyday evidence: JORBA tags its singletrack that way,
+    so an unknown surface needs a cycleway, a corridor name or a route relation, and a rough
+    surface is never rescued by a name. Agency "yes" counts as bike-legal but not as a
+    surface. Unverified = no cycleway, no bike-legal OSM tag and no agency "yes": shown with
+    an amber flag, never discounted, no loop credit, and an option built on it needs 800 m of
+    gain instead of 400. Agency surfaces fill only a missing OSM surface; agency packed gravel
+    / stone dust also marks the edge unpaved (after the base weight, so avoid-unpaved sees it
+    and default routing does not change). The spec's test table expected PorousPavement ->
+    packed, but its own yaml lists porouspavement as paved; the yaml wins (test uses
+    StoneDust for packed). Classification is keyed by eid + OSM way id because 334 eids join
+    a path and a road between the same two nodes. Cached in data/derived/carfree.json (key:
+    graph build time, layers.geojson mtime/size, sha1 of carfree.yaml, layer_overrides.yaml
+    and carfree.py itself, so a code update never serves a stale cache): 1.1-4 s to compute.
+59. **Agency "no" yields to OSM only for cycleway + bicycle=designated + a bike route
+    relation** (the rule the spec wrote for two MCPC "no" pieces on the Pompton Valley Rail
+    Trail). With the union coverage of 56 those pieces only touch the trail (1-2 % of an
+    edge), so on today's data nothing yields (`make carfree` lists none); the rule stays as
+    protection and is tested synthetically.
+60. **Car-free preference Off / Prefer / Seek out (0 / 0.5 / 1), default Prefer** in the API
+    and the UI (remembered per browser); `Prefs.carfree` defaults to 0 internally so
+    matching, the CLI's other commands and the existing tests are unchanged. Discount at
+    carfree=1: class 1 x0.5, 2 x0.6, 3 x0.8, linear in the preference, floor 0.5; preferred +
+    car-free takes the stronger of the two, not the product; packed car-free paths lose the
+    unpaved surcharge and LTS bump unless avoid-unpaved is on (then they keep x4). No bike-type
+    selector, MTB option or new surface control (avoid-unpaved stays the only one).
+61. **Trail-anchored loops.** For networks whose quiet-road distance from home fits
+    (2 x distance <= 1.1 x target), chains home -> entry -> exit -> home in both directions
+    and, added after measuring, out and back along the trail (home -> b -> a -> b -> home and
+    home -> a -> b -> a -> home): the Highlands Rail Trail is linear and its through loops were
+    11.6-13.0 mi with at most 1.89 mi car-free, while the out-and-back chain gives 15.0-15.3 mi
+    with 3.8-4.1 mi. Reuse 1.5, one stretch via off the exit at 8 angles, a trail candidate
+    may not carry more than 1.5 mi more LTS 3-4 than the quietest plain candidate, 4 s cap.
+    Score bonus -carfree x 4 x credit-mi / mi (credit 1 / 0.85 / 0.5, unverified 0). Seek out
+    reserves the last slot for a verified >= 0.25 mi car-free loop when one is in the window.
+62. **Tap-ins are judged by net stress, network distance only, and the empty state is
+    honest.** Windows per pass near an indexed network (a pass also ends at a protected via),
+    route edges outside the window x3 but not the window's own roads (a route that goes out
+    and back on the same street otherwise detoured round itself and every option failed the
+    LTS 3-4 test), woods trails the route does not use x1e6. Variants are screened with numpy
+    segment sums, then the best 4 per kind and window are pruned (turnaround protected) and
+    checked exactly: gain >= 400 m (800 m mostly unverified), run >= 300 m, -15 % <= added <=
+    min(max(1 mi, 25 %), 3 mi), added <= 3 x gain, no new banned / closed / woods edge, net LTS
+    3-4 <= 160 m. One option per network and kind, Jaccard dedupe, at most 3. Without
+    options the card shows the nearest network by quiet roads (multi-source Dijkstra from
+    the route), e.g. "Nearest car-free path: Highlands Rail Trail, 4.3 mi away by quiet roads
+    (via Union Avenue (CR 511), busy)". Option text numbers come from the same 2-decimal
+    values as the UI stat line so the two never disagree.
+63. **Routes with match gaps get no options in v1** ("Car-free options need a track fully on
+    the mapped roads."); splicing a variant across a gap would invent riding.
+64. **Sidepaths**: a car-free edge with >= 60 % of its length within 20 m of a routable road
+    edge is class 3 and flagged ("path beside the road: watch driveways"), but only beside a
+    road with traffic (LTS >= 2, `sidepath.road_min_lts`): the Highlands Rail Trail runs
+    438 m beside Greenwood Avenue (LTS 1) and stays a bike path; Mountain Lakes Boulevard
+    Walk Path stays class 3.
+65. **Measured acceptance values and graph size** (2026-10-18, this machine). Graph after the
+    tag rebuild: 45,564 nodes, 110,585 edges (104,675 routable directed), `make build` 57 s
+    (graph 48 s; layers 6 s), classification 1.1 s fresh, cache load instant. Highlands Rail
+    Trail 1.72 mi class 1 (4.9 mi from home by quiet roads, 6 access points); Pompton Valley
+    Rail Trail 5.19 mi class 1 (11.6 mi). 15 mi Seek out: "NE 15.3 mi loop via Highlands Rail
+    Trail" 4.58 mi verified car-free (+2.2 %, LTS 3-4 3.72 mi against 2.71 for #1), 3.4 s;
+    Prefer: 15.5 mi with 2.80 mi car-free, 3.6 s; Off: none, 2.4 s. 10 mi (any setting): no
+    candidate rides >= 0.1 mi car-free, so /loops returns the hint "Highlands Rail Trail, 4.9
+    mi away by quiet roads" (the test pins [3.5, 6.5]); 1.5-1.7 s. 5 mi: no options, nearest
+    Highlands Rail Trail 4.3 mi by road from the #1 loop; 6.3 s. Manual route home ->
+    (40.965, -74.30) -> (40.975, -74.28) -> home (30.2 mi: the pocket closed in by NJ 23 /
+    I-287 / the river): "At mile 12.0 the Pompton Valley Rail Trail (bike path) is right
+    here: this version adds 2.1 mi and rides 2.1 mi more car-free (out and back on the
+    trail)", trail_options 170 ms; applied through /route it is 32.31 mi with 0 closed miles.
+    Library loops: 3-4 ms each (no network within 800 m). Thresholds in the tests: 15 mi Seek
+    >= 2.0 / Prefer >= 1.5 mi verified, trail_options <= 0.5 s, 10-mi Seek /loops <= 15 s.
