@@ -154,7 +154,14 @@ def match_track(
             for li in range(prev[0] + 1, nxt[0]):
                 parts.append((li, 0, len(tl[li].cum) - 1))
             parts.append((nxt[0], 0, nxt[1]))
-        length = sum(float(tl[li].cum[b] - tl[li].cum[a]) for li, a, b in parts)
+        recorded = sum(float(tl[li].cum[b] - tl[li].cum[a]) for li, a, b in parts)
+        # separate track lines (segments, or a GPS dropout that split_jumps cut) have no
+        # points between them; the straight hop from one to the next is the best estimate
+        between = sum(
+            float(math.hypot(*(tl[l2].xy[a2] - tl[l1].xy[b1])))
+            for (l1, _a1, b1), (l2, a2, _b2) in zip(parts, parts[1:], strict=False)
+        )
+        length = recorded + between
         out = any(
             np.any(np.hypot(tl[li].xy[a : b + 1, 0] - hx, tl[li].xy[a : b + 1, 1] - hy) > graph_r)
             for li, a, b in parts
@@ -164,7 +171,13 @@ def match_track(
         else:
             p, q = tl[prev[0]].xy[prev[2]], tl[nxt[0]].xy[nxt[1]]
             jump = float(math.hypot(q[0] - p[0], q[1] - p[1]))
-        return {"length_m": length, "jump_m": jump, "outside": bool(out)}
+        return {
+            "length_m": max(length, jump),
+            "jump_m": jump,
+            "outside": bool(out),
+            # (almost) nothing recorded in between: a recording gap, not a ride off the map
+            "dropout": bool(between > 0 and recorded < min_run),
+        }
 
     pieces: list[list[tuple[int, int, int]]] = []
     piece_gaps: list[dict | None] = []  # gap before each piece (None = bridged / first)
@@ -278,7 +291,23 @@ def match_track(
             piece_gap_out.append(pending)
 
     result = MatchResult(None, on_network=on_network, track_m=track_m, outside_radius_m=outside_m)
-    edge_pieces = [p for p in edge_pieces if p]
+    # a piece that prune() emptied (a short out-and-back or GPS stub, e.g. a driveway roll-out
+    # before the ride) goes, and the gap before it joins the gap before the next kept piece,
+    # so pieces and their gaps stay paired; a leftover gap at either end joins lead / tail
+    kept: list[tuple[list[int], dict | None]] = []
+    carry: dict | None = None
+    for p, g in zip(edge_pieces, piece_gap_out, strict=True):
+        if not p:
+            carry = _join_gaps(carry, g)
+            continue
+        kept.append((p, _join_gaps(carry, g)))
+        carry = None
+    if kept and kept[0][1] is not None:
+        lead = _join_gaps(lead, kept[0][1])
+        kept[0] = (kept[0][0], None)
+    tail = _join_gaps(tail, carry) if kept else tail
+    edge_pieces = [p for p, _g in kept]
+    piece_gap_out = [g for _p, g in kept]
     if not edge_pieces:
         if lead:
             result.gaps.append({**lead, "at_m": 0.0, "where": "all"})
@@ -314,13 +343,28 @@ def match_track(
     return result
 
 
+def _join_gaps(a: dict | None, b: dict | None) -> dict | None:
+    """Two consecutive unmatched stretches (around a dropped piece) as one gap."""
+    if a is None or b is None:
+        return a if b is None else b
+    return {
+        "length_m": a["length_m"] + b["length_m"],
+        "jump_m": a.get("jump_m", 0.0) + b.get("jump_m", 0.0),
+        "outside": bool(a.get("outside") or b.get("outside")),
+        "dropout": bool(a.get("dropout") or b.get("dropout")),
+    }
+
+
 def _combine(rg: RoutingGraph, routes: list[Route], gaps: list[dict | None], prefs: Prefs) -> Route:
     """One Route from pieces: totals over all edges, drawing / profile / turns per piece."""
     all_edges = [e for r in routes for e in r.edges]
     out = build_route(rg, all_edges, prefs)
     geom, prof, segs, turns = [], [], [], []
     offset = 0.0
+    breaks = []  # geometry indices where a new piece starts (GPX: a new <trkseg>)
     for i, (r, g) in enumerate(zip(routes, gaps, strict=True)):
+        if i:
+            breaks.append(len(geom))
         geom += r.geometry
         prof += [[round(d + offset, 1), z] for d, z in r.profile]
         segs += r.segments
@@ -330,9 +374,12 @@ def _combine(rg: RoutingGraph, routes: list[Route], gaps: list[dict | None], pre
                 continue
             if t["type"] == "start" and i > 0:
                 gap_mi = (g or {}).get("length_m", 0.0) / MILE_M
-                where = (
-                    "outside the map area" if (g or {}).get("outside") else "off the mapped roads"
-                )
+                if (g or {}).get("dropout"):
+                    where = "with no GPS points"
+                elif (g or {}).get("outside"):
+                    where = "outside the map area"
+                else:
+                    where = "off the mapped roads"
                 t = {**t, "type": "gap", "name": f"{t['name']} (after {gap_mi:.1f} mi {where})"}
             turns.append(t)
         offset += r.distance_m
@@ -343,4 +390,6 @@ def _combine(rg: RoutingGraph, routes: list[Route], gaps: list[dict | None], pre
     out.extra["piece_starts"] = [
         sum(len(x.edges) for x in routes[:i]) for i in range(1, len(routes))
     ]
+    # the drawing never jumps across a gap: GPX export starts a new track segment here
+    out.extra["geometry_breaks"] = breaks
     return out

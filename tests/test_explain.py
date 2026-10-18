@@ -165,3 +165,44 @@ def test_match_nothing_on_the_network(line):
     far = [(-74.0 + i * 0.001, 41.5) for i in range(30)]
     m = match_track(rg, [far], Prefs(), load_library_config())
     assert m.route is None and m.on_network == 0.0
+
+
+def _drive_and_ride(settings):
+    """A 60 m driveway, a 2.5 km road, then six 300 m edges: a road to ride after a jump."""
+    specs = [{"length_m": 60, "name": "Driveway"}, {"length_m": 2500, "name": "Long Road"}]
+    specs += [{"length_m": 300, "name": "Ride Road"}] * 6
+    rg = make_line_graph(settings, specs)
+    return rg, forward_edges(rg, len(specs))
+
+
+def test_match_drops_a_short_out_and_back_piece(settings):
+    # a driveway roll-out recorded as its own segment, then the ride 2.5 km away: the
+    # out-and-back prunes to nothing and must not knock the pieces and gaps out of step
+    rg, edges = _drive_and_ride(settings)
+    stub = _line_coords(rg, edges[:1])
+    ride = _line_coords(rg, edges[2:])
+    m = match_track(rg, [stub + stub[::-1][1:], ride], Prefs(), load_library_config())
+    assert m.route is not None and m.pieces == 1
+    assert m.route.edges == edges[2:]
+    (g,) = m.gaps
+    assert g["where"] == "start" and g["length_m"] > 2000 and g["dropout"]
+
+
+def test_gap_between_track_lines_has_its_length_and_its_own_gpx_segment(settings):
+    from quietloops.gpx import parse_gpx, route_to_gpx
+
+    rg, edges = _drive_and_ride(settings)
+    first, second = _line_coords(rg, edges[2:4]), _line_coords(rg, edges[6:])
+    m = match_track(rg, [first, second], Prefs(), load_library_config())
+    assert m.pieces == 2
+    (g,) = m.gaps
+    # the two lines are ~600 m apart with no points in between: the jump is the gap length
+    assert g["where"] == "middle" and g["dropout"] and 550 < g["length_m"] < 650
+    ex = explain_route(rg, m.route, Prefs(), match=m.to_dict())
+    (note,) = _by_kind(ex, "gap")
+    assert "jumps 0.4 mi with no GPS points" in note["text"]
+    d = m.route.to_dict()
+    gap_turn = next(t for t in d["turns"] if t["type"] == "gap")
+    assert "after 0.4 mi with no GPS points" in gap_turn["name"]
+    lines = parse_gpx(route_to_gpx(d, "two pieces"))["lines"]
+    assert len(lines) == 2 and sum(len(x) for x in lines) == len(d["geometry"])

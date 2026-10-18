@@ -26,10 +26,16 @@ def route_to_gpx(route: dict, name: str | None = None) -> str:
         f"miles by LTS {route.get('miles_by_lts', {})}"
     )
     track = gpxpy.gpx.GPXTrack(name=name)
-    seg = gpxpy.gpx.GPXTrackSegment()
     geometry = route.get("geometry", [])
     profile = route.get("profile", [])
+    # an imported track matched in pieces (gaps off the map) gets one <trkseg> per piece,
+    # so a device never draws or follows a straight line across the gap
+    breaks = {int(b) for b in route.get("geometry_breaks") or []}
+    seg = gpxpy.gpx.GPXTrackSegment()
     for i, (lon, lat) in enumerate(geometry):
+        if i in breaks and seg.points:
+            track.segments.append(seg)
+            seg = gpxpy.gpx.GPXTrackSegment()
         elev = profile[i][1] if i < len(profile) else None
         seg.points.append(gpxpy.gpx.GPXTrackPoint(latitude=lat, longitude=lon, elevation=elev))
     track.segments.append(seg)

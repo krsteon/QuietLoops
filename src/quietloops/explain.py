@@ -322,6 +322,13 @@ def _gap_notes(rg: RoutingGraph, match: dict | None) -> list[dict]:
     radius = rg.G.graph.get("radius_miles", rg.settings.radius_miles)
     out = []
     for g in match.get("gaps", []):
+        if g.get("dropout"):  # no GPS points in between: only the straight jump is known
+            text = (
+                f"the track jumps {_mi(g['length_m'])} mi with no GPS points (a recording "
+                "gap); not included in these stats"
+            )
+            out.append(_note("gap", g["at_m"], g["at_m"], text, "medium"))
+            continue
         where = (
             f"outside the {radius:g}-mile map area"
             if g.get("outside")
