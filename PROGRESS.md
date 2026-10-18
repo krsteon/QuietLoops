@@ -66,20 +66,31 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   and asserts the manual route is a new route through the clicked points.
 - **Trails & routes browse layer** (`layers.py`, `make layers`): NJDEP Statewide Trails, NJ
   State Park Service, Morris County Park Commission and USGS trails (ArcGIS, paged, cached in
-  `data/raw/layers/`), NJDOT touring-guide KMLs and OSM bicycle/mtb route relations from the
-  cached PBF, normalized to one schema (bike_use yes / unverified / no / restricted, metric
+  `data/raw/layers/`), all 25 NJDOT touring-guide KMLs (3 reach the area) and OSM route
+  relations whose route tag includes bicycle or mtb (also shared trails tagged
+  hiking;mtb / hiking;horse;bicycle; proposed routes left out) from the cached PBF, normalized to one schema (bike_use yes / unverified / no / restricted, metric
   length), deduped across sources (15 m buffer in EPSG:32618) and written to
   `data/derived/layers.geojson` for home +- 15 mi: MCPC 1870, NJSP 696, NJDEP 922, USGS 546,
-  OSM routes 11, NJDOT tours 3 features (4048 duplicates dropped). `GET /browse?bbox=` serves
+  OSM routes 36, NJDOT tours 3 features (5275 duplicates dropped: NJSP 5, NJDEP 1768, USGS
+  3502; 4048 is the USGS in-area count). NJSP "No" (not designated for bikes) is "no bikes"
+  with the state park rule as the card note on state land only (31 county / private /
+  non-profit trails are "not stated"); NJDEP N + MTB U stays "no". When a dropped duplicate
+  states a different bike status, the card says "Sources disagree: ...". A refresh whose
+  download fails keeps the cached copy. `GET /browse?bbox=` serves
   features in view (zoom-simplified, 6-dp coords, limit cap, 422 on bad bbox, empty + hint
   when not built), `GET /browse/sources` the legend metadata, `GET /linkouts` the link list;
-  none of them load the graph. UI "Trails" tab: master toggle, per-source chips with counts,
+  none of them load the graph. UI "Trails" tab: master toggle, "Also on the other tabs"
+  switch (off by default: trails draw in the Trails tab only, and the map legend gains a
+  "trails" key whenever they are drawn), per-source chips with counts,
   overlay toggles (Waymarked cycling/MTB, CyclOSM, OSM US trails vector), lines coloured by
   bike status fetched on map move (300 ms debounce); tap a line for a card (source, surface,
   length, bike status, credit) with "Plan a loop through here" (must-visit point for the loop
   generator). "Open this view in..." (map button + Trails tab) opens Strava heatmap, Ride with
   GPS, Trailforks, Komoot, Waymarked, OSM + GPS traces, CyclOSM, Garmin, cycle.travel or
-  BRouter at the current view. Source credits follow the enabled layers.
+  BRouter at the current view (dialog: close button at the top, Escape closes, footer always
+  in view). Map credits follow the layers drawn: a full line on desktop, the (i) button above
+  the bottom sheet on phones. The trail card is panned fully into view (edges and sheet);
+  "Plan a loop through here" scrolls the Loops sheet to the "Through:" chip and candidates.
 - **Route library + "What to expect"** (`library.py`, `matching.py`, `explain.py`): import GPX,
   FIT, TCX, KML/KMZ, .gz, zips and the Strava archive (cycling activity types only) into
   `data/library/` (gitignored, deduped by sha256), from the CLI (`make import`) or the UI
@@ -102,7 +113,7 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   (raw body + `?filename=`, 60 MB cap), `POST /library/import-url`, `GET /library`,
   `GET|DELETE /library/{id}`, `POST /library/{id}/match` (503 without a graph); `/route` and
   `/loops` responses carry `explain`.
-- **Tests** (`make check`, 147 passed, 1 skipped): library parsers (GPX segments, TCX
+- **Tests** (`make check`, 162 passed, 1 skipped): library parsers (GPX segments, TCX
   whitespace / missing positions, an in-test FIT encoder, KML/KMZ, gz, zips), dedupe, Strava
   archive filtering, links (RWGPS without a key, with a fake connector, other sites never
   fetched), /library API (size cap, 422, 503 without graph, browse bbox), explain notes on a
@@ -112,14 +123,19 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   local dates, zoom-simplified / clipped / limited library browse, posted vs assumed speeds; earlier:
   browse layers (ArcGIS paging + field mapping with a
   fake fetcher, NJDEP 'U' -> unverified, overrides, KML parse, metric dedupe, cache-first
-  build + refresh, /browse validation/filtering/empty, /browse/sources, link-out config); LTS table, tile math, graph connectivity, ban edges,
+  build + refresh, failed refresh keeps the cache, NJSP "No" by ownership, bike vs MTB flag
+  precedence, dedupe disagreement notes, multi-use OSM route tags + proposed excluded, NJDOT
+  page vs KML names, /browse validation/filtering/empty, /browse/sources, link-out config); LTS table, tile math, graph connectivity, ban edges,
   one-way directedness, geometry orientation, mirrored gain, crossing connectors, routing
   (crossing without violation, via order, stats, user bans, stress cap), loops (count/window/
   bans/speed/out-and-back/dedupe/must-visit), GPX round-trip, track matcher, API endpoints
   (incl. 422 on bad input). Fixture map-match tests skip because `fixtures/` is empty here.
 - **Screenshots** (`make screenshot`): 01-04 as before, plus 05 trails browse, 06 trail card,
   07 loop through a tapped trail, 08 "Open this view in..." sheet, phone and desktop; the
-  script asserts trail features rendered and every link placeholder was filled. 09 imports a
+  script asserts trail features rendered and every link placeholder was filled, the trail
+  card is not clipped, trails are hidden on the Loops tab, the "Through:" chip is in view,
+  the dialog's close buttons are visible and Escape closes it, a wrapped world copy gives a
+  valid /browse box, credits placement, and overlays draw under the trail highlight. 09 imports a
   GPX of the first 10-mile loop through the Library tab file picker into an empty temporary
   library (`QUIETLOOPS_LIBRARY_DIR`; asserts "imported 1" and that the library layer draws
   it; the entry is deleted after each size, the rider's `data/library` is never used), 10 matches it and shows What to expect with a tapped note
@@ -141,6 +157,9 @@ Another machine (macOS): `python3.12 -m venv .venv && make install`, then `make 
   away: first candidate 28.9 mi for a 23-mile target).
 - Browse-layer source data is cached forever; `make layers REFRESH=1` is manual (NJDEP edits
   the layer a few times a year). Pequannock override only reaches features with a park field.
+- NJDOT tours: only 3 of the 25 KMLs reach home +- 15 mi (Great Swamp Ride is 2 mi south of
+  the box); two tours (High Point to Cape May, East Coast Greenway) are PDF only. Six New
+  York MTB/hiking relations Waymarked shows near Sterling Forest are not in the NJ extract.
 - Ride with GPS and Garmin link-outs open at their own default view (no position parameter);
   the Komoot and cycle.travel position formats are unverified (DECISIONS.md 29).
 

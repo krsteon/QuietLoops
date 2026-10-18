@@ -319,3 +319,18 @@ Review fixes for the route library / explain round:
     area clip keeps the same 3, because the others lie outside home +- 15 mi: Great Swamp
     Ride ends at 40.746 N, 2 mi south of the box (40.778 N); Old Mine Road and Allamuchy are
     west of -74.68. The low count was the radius, not the parser.
+55. **Trails UI review fixes**: (a) trail lines draw in the Trails tab only by default; an
+    "Also on the other tabs" switch (remembered) shows them over Loops / Manual / Route, and
+    the map legend gets a "trails" key whenever they are drawn; map credits follow what is
+    drawn. (b) Credits: a full attribution line on desktop (no more folded (i)); on phones the
+    folded (i) button, now kept above the bottom sheet (CSS, follows collapse). Expanded on a
+    phone, the many trail credits covered the trail card's button, so it stays folded there.
+    (c) The trail and library cards are panned fully into view, horizontally too, above the
+    sheet and the (i) button. (d) "Plan a loop through here" scrolls the Loops sheet to the
+    "Through:" chip and the candidates. (e) The "Open this view in..." dialog has a close
+    button in its header, a fixed footer (only the list scrolls), Escape closes it, focus
+    moves in and back and Tab stays inside. (f) Overlays insert below browse-selected so the
+    tapped-trail highlight stays on top. (g) /browse and link-outs use the wrapped centre:
+    the bbox is shifted by whole turns so its centre is in -180..180, then clamped. (h) The
+    desktop legend moved left of the map buttons it used to cover. The Playwright script
+    asserts each of these.

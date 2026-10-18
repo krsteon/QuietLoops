@@ -85,6 +85,8 @@
   .drop summary { padding: 10px 0; margin: 0; }
   .drop[open] summary { margin-bottom: 2px; }
   #lib-show { margin-top: 4px; font-weight: 600; }
+  #browse-everywhere { margin: 2px 0 6px; font-weight: 600; }
+  #browse-everywhere small { font-weight: 400; }
   #lib-show small { font-weight: 400; }
   .drop.over, body.dragging .drop { border-color: var(--accent); background: #e8f0fe; }
   .filebtn { position: relative; display: flex; align-items: center; justify-content: center; min-height: 44px; border-radius: 10px; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; margin: 8px 0; }
@@ -104,6 +106,7 @@
   #legend span { display: inline-flex; align-items: center; margin-right: 8px; }
   #legend i { width: 14px; height: 4px; display: inline-block; margin-right: 4px; border-radius: 2px; }
   #legend .ban { background: repeating-linear-gradient(45deg, #d6322b 0 3px, #fff 3px 5px); height: 6px; }
+  #legend .trl { background: #00695c; box-shadow: 0 0 0 1.5px #fff, 0 0 0 2.5px #9e9e9e; height: 3px; }
   #title { position: absolute; top: 10px; left: 10px; z-index: 4; background: rgba(255,255,255,.93); border-radius: 10px; padding: 6px 10px; font-weight: 700; box-shadow: 0 1px 6px rgba(0,0,0,.2); }
   #title small { font-weight: 400; color: var(--muted); }
   #toast { position: absolute; left: 50%; top: 56px; transform: translateX(-50%); background: #323232; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px; z-index: 6; display: none; max-width: 90vw; }
@@ -144,15 +147,26 @@
   .maplibregl-ctrl-group button.linkout-btn { min-height: 0; width: 29px; height: 29px; padding: 0; border: 0; border-radius: 4px; font-size: 16px; font-weight: 700; line-height: 29px; }
   #linkout-sheet { position: absolute; inset: 0; background: rgba(0,0,0,.35); z-index: 7; display: none; align-items: flex-end; justify-content: center; }
   #linkout-sheet.on { display: flex; }
-  #linkout-sheet .card { background: var(--bg); width: 100%; max-width: 440px; max-height: 80vh; overflow-y: auto; border-radius: 16px 16px 0 0; padding: 12px 16px 18px; box-shadow: 0 -4px 24px rgba(0,0,0,.2); }
-  #linkout-sheet h3 { margin-top: 4px; }
+  /* header and footer stay in view; only the link list scrolls */
+  #linkout-sheet .card { background: var(--bg); width: 100%; max-width: 440px; max-height: 85vh; display: flex; flex-direction: column; border-radius: 16px 16px 0 0; padding: 10px 16px calc(14px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 24px rgba(0,0,0,.2); }
+  #linkout-sheet .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none; }
+  #linkout-sheet h3 { margin: 4px 0; }
+  #linkout-x { flex: none; width: 44px; padding: 0; font-size: 18px; border: 0; }
+  #linkout-sheet #linkout-where { flex: none; margin-top: 0; }
+  #linkout-list { overflow-y: auto; min-height: 0; flex: 1 1 auto; }
+  #linkout-sheet .foot { flex: none; border-top: 1px solid var(--line); padding-top: 4px; }
+  #linkout-sheet .foot .hint { margin: 4px 0; }
   #linkout-list a { display: flex; justify-content: space-between; align-items: center; min-height: 44px; padding: 0 12px; margin: 6px 0; border: 1px solid var(--line); border-radius: 10px; color: var(--fg); text-decoration: none; font-weight: 600; }
   #linkout-list a small { color: var(--muted); font-weight: 400; font-size: 12px; }
-  #linkout-close { width: 100%; margin-top: 8px; }
+  #linkout-close { width: 100%; margin-top: 4px; }
+  .trail-card .conflict { color: #8a4b00; }
 
   @media (max-width: 899px) {
     #legend { top: 50px; left: 10px; right: auto; padding: 4px 8px; font-size: 11px; }
     #legend span { margin-right: 6px; }
+    /* map credits (and any bottom control) above the bottom sheet, not under it */
+    .maplibregl-ctrl-bottom-right, .maplibregl-ctrl-bottom-left { bottom: var(--sheet-h); transition: bottom .2s ease; }
+    body.sheet-collapsed .maplibregl-ctrl-bottom-right, body.sheet-collapsed .maplibregl-ctrl-bottom-left { bottom: 64px; }
   }
   @media (min-width: 900px) {
     #panel { top: 0; bottom: 0; right: auto; width: var(--panel-w); height: auto !important; border-radius: 0; box-shadow: 4px 0 24px rgba(0,0,0,.15); }
@@ -161,6 +175,8 @@
     #tabs { padding-top: 12px; }
     #map { left: var(--panel-w); }
     #title { left: calc(var(--panel-w) + 10px); }
+    /* clear of the zoom / locate / open-in buttons in the top-right corner */
+    #legend { right: 56px; }
     #linkout-sheet { align-items: center; }
     #linkout-sheet .card { border-radius: 16px; }
   }
@@ -175,15 +191,21 @@
   <span><i style="background:var(--lts3)"></i>LTS 3</span>
   <span><i style="background:var(--lts4)"></i>LTS 4</span>
   <span><i class="ban"></i>banned</span>
+  <span id="legend-trails" style="display:none" title="Trails &amp; routes layer (Trails tab)"><i class="trl"></i>trails</span>
 </div>
 <div id="toast"></div>
 <div id="linkout-sheet" role="dialog" aria-modal="true" aria-labelledby="linkout-title">
   <div class="card">
-    <h3 id="linkout-title">Open this view in…</h3>
+    <div class="head">
+      <h3 id="linkout-title">Open this view in…</h3>
+      <button id="linkout-x" type="button" aria-label="Close" title="Close (Esc)">✕</button>
+    </div>
     <p class="hint" id="linkout-where"></p>
     <div id="linkout-list"></div>
-    <p class="hint">Opens in a new tab. Nothing is sent to or fetched from these sites by QuietLoops.</p>
-    <button id="linkout-close">Close</button>
+    <div class="foot">
+      <p class="hint">Opens in a new tab. Nothing is sent to or fetched from these sites by QuietLoops.</p>
+      <button id="linkout-close" type="button">Close</button>
+    </div>
   </div>
 </div>
 <div id="busy">Working…</div>
@@ -267,6 +289,7 @@
     <section id="trails" class="tab">
       <button id="browse-toggle" class="switch"><span>Trails &amp; routes</span><span id="browse-toggle-state">off</span></button>
       <p class="hint" id="browse-status">Scroll the map to browse open trail and bike-route data. Tap a line for details.</p>
+      <button id="browse-everywhere" class="switch small"><span>Also on the other tabs <small class="hint">(Loops, Manual, Route)</small></span><span id="browse-everywhere-state">off</span></button>
       <div class="bike-legend">
         <span><i class="sw yes"></i>bikes allowed</span>
         <span><i class="sw unverified"></i>not stated</span>

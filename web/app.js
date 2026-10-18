@@ -22,6 +22,7 @@
     tab: "loops",         // the open panel tab
     browse: {
       on: true,           // master toggle (remembered per browser)
+      everywhere: false,  // also draw trails over the Loops / Manual / Route maps
       sources: null,      // /browse/sources payload
       off: new Set(),     // source ids the rider switched off
       overlays: new Set(),// overlay ids switched on
@@ -88,12 +89,15 @@
     document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("on", s.id === name));
     $("panel").classList.remove("collapsed");
     $("content").scrollTop = 0;
-    const libWas = state.browse.sources ? libraryVisible() : false;
+    const ready = state.browse.sources && map.getLayer("browse-library");
+    const was = ready ? [libraryVisible(), trailsVisible()].join() : "";
     state.tab = name;
-    // the rider's own tracks only show in the Library and Trails tabs
-    if (state.browse.sources && map.getLayer("browse-library")) {
+    // trails show in the Trails tab (elsewhere only when the rider asks); the rider's own
+    // tracks only in the Library and Trails tabs
+    if (ready) {
       applyBrowseVisibility();
-      if (libraryVisible() !== libWas) loadBrowse();
+      if (name !== "trails") closeTrailPopup();
+      if ([libraryVisible(), trailsVisible()].join() !== was) { updateBrowseAttribution(); loadBrowse(); }
     }
   }
 
@@ -136,11 +140,14 @@
   let attribCtl = null;
   function setAttribution(extra) {
     if (attribCtl) map.removeControl(attribCtl);
-    attribCtl = new maplibregl.AttributionControl({ compact: true, customAttribution: extra && extra.length ? extra : undefined });
+    // wide screens: the full credit line, always visible. Phones: MapLibre's compact (i)
+    // button, folded (expanded, several trail credits cover the map and the trail card's
+    // button), and CSS keeps it above the bottom sheet so it can be tapped. Full credits
+    // are also listed in the Trails tab.
+    const compact = window.innerWidth < 900;
+    attribCtl = new maplibregl.AttributionControl({ compact, customAttribution: extra && extra.length ? extra : undefined });
     map.addControl(attribCtl, "bottom-right");
-    // start collapsed (the (i) button expands it); with several trail credits the expanded
-    // bar would cover the bottom of the map. Full credits are also listed in the Trails tab.
-    const el = map.getContainer().querySelector(".maplibregl-ctrl-attrib");
+    const el = compact && map.getContainer().querySelector(".maplibregl-ctrl-attrib");
     if (el) el.classList.remove("maplibregl-compact-show");
   }
   setAttribution([]);
@@ -278,6 +285,10 @@
   }));
   document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
   $("handle").addEventListener("click", () => $("panel").classList.toggle("collapsed"));
+  // the map's bottom controls (attribution) sit above the phone's bottom sheet; the sheet
+  // changes height when collapsed or when a tab opens it again
+  new MutationObserver(() => document.body.classList.toggle("sheet-collapsed", $("panel").classList.contains("collapsed")))
+    .observe($("panel"), { attributes: true, attributeFilter: ["class"] });
 
   $("generate").addEventListener("click", generateLoops);
 
@@ -638,18 +649,24 @@
     const b = state.browse, t = state.tab;
     return !b.off.has("library") && (t === "library" || (t === "trails" && b.on));
   }
+  // Trails & routes are drawn in the Trails tab; over the Loops / Manual / Route maps only
+  // when the rider turns on "Also on the other tabs" (then the map legend explains them)
+  function trailsVisible() {
+    const b = state.browse;
+    return b.on && (state.tab === "trails" || b.everywhere);
+  }
   function applyBrowseVisibility() {
-    const b = state.browse, lib = libraryVisible();
+    const lib = libraryVisible(), trails = trailsVisible();
     const vis = (id, on) => map.getLayer(id) && map.setLayoutProperty(id, "visibility", on ? "visible" : "none");
-    ["browse-casing", "browse-no", "browse-unverified", "browse-restricted", "browse-yes"].forEach((id) => vis(id, b.on));
+    ["browse-casing", "browse-no", "browse-unverified", "browse-restricted", "browse-yes"].forEach((id) => vis(id, trails));
     vis("browse-library", lib);
-    vis("browse-selected", b.on || lib);
+    vis("browse-selected", trails || lib);
+    $("legend-trails").style.display = trails ? "" : "none";
     renderLibShow();
   }
   // the source ids to fetch for the current tab and toggles
   function wantedSources() {
-    const b = state.browse;
-    return enabledSources().filter((s) => (s.id === "library" ? libraryVisible() : b.on)).map((s) => s.id);
+    return enabledSources().filter((s) => (s.id === "library" ? libraryVisible() : trailsVisible())).map((s) => s.id);
   }
   function renderLibShow() {
     const on = !state.browse.off.has("library");
@@ -662,6 +679,7 @@
     remember("browse.off", [...b.off]);
     renderBrowseChips();
     applyBrowseVisibility();
+    updateBrowseAttribution();
     loadBrowse();
   }
 
@@ -670,10 +688,13 @@
     b.on = recall("browse.on", true);
     b.off = new Set(recall("browse.off", []));
     b.overlays = new Set(recall("browse.overlays", []));
+    b.everywhere = recall("browse.everywhere", false);
     $("browse-toggle").addEventListener("click", () => { b.on = !b.on; remember("browse.on", b.on); applyBrowseToggle(); });
+    $("browse-everywhere").addEventListener("click", () => { b.everywhere = !b.everywhere; remember("browse.everywhere", b.everywhere); applyBrowseToggle(); });
     $("lib-show").addEventListener("click", toggleLibraryShown);
     $("open-in").addEventListener("click", openLinkouts);
     $("linkout-close").addEventListener("click", closeLinkouts);
+    $("linkout-x").addEventListener("click", closeLinkouts);
     $("linkout-sheet").addEventListener("click", (e) => { if (e.target.id === "linkout-sheet") closeLinkouts(); });
     $("must-visit-clear").addEventListener("click", () => setMustVisit(null));
     try {
@@ -692,6 +713,9 @@
     const b = state.browse;
     $("browse-toggle").classList.toggle("on", b.on);
     $("browse-toggle-state").textContent = b.on ? "on" : "off";
+    $("browse-everywhere").classList.toggle("on", b.on && b.everywhere);
+    $("browse-everywhere").disabled = !b.on;
+    $("browse-everywhere-state").textContent = b.everywhere ? "on" : "off";
     applyBrowseVisibility();
     if (!b.on) closeTrailPopup();
     updateBrowseAttribution();
@@ -764,9 +788,10 @@
     if (!o) return;
     const sid = "ov-" + id, lid = "ov-" + id + "-layer";
     if (on && !map.getSource(sid)) {
-      // overlays draw above the stress map but under the trail lines and the route;
-      // opaque basemaps (position: below_stress) go under the stress lines instead
-      const before = o.position === "below_stress" ? "stress-line" : "browse-casing";
+      // overlays draw above the stress map but under the trail lines, the blue highlight of
+      // the tapped trail (browse-selected, the lowest browse layer) and the route; opaque
+      // basemaps (position: below_stress) go under the stress lines instead
+      const before = o.position === "below_stress" ? "stress-line" : "browse-selected";
       if (o.type === "vector") {
         map.addSource(sid, { type: "vector", url: o.url, attribution: o.attribution });
         map.addLayer({ id: lid, type: "line", source: sid, "source-layer": o.source_layer || "trail", paint: { "line-color": o.color || "#6d4c41", "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.6, 15, 2], "line-dasharray": [2, 1] } }, before);
@@ -780,8 +805,11 @@
 
   function updateBrowseAttribution() {
     const b = state.browse;
+    // map credits follow what is drawn now (no trail credits over the Loops map when the
+    // trails are not shown there); the Trails tab lists every enabled source
+    const shown = b.sources ? enabledSources().filter((s) => (s.id === "library" ? libraryVisible() : trailsVisible())) : [];
+    setAttribution([...new Set(shown.map((s) => s.attribution).filter(Boolean))]);
     const credits = b.on && b.sources ? enabledSources().map((s) => s.attribution).filter(Boolean) : [];
-    setAttribution([...new Set(credits)]);
     const notes = b.on && b.sources ? enabledSources().filter((s) => s.disclaimer).map((s) => `<p>${esc(s.label)}: ${esc(s.disclaimer)}</p>`) : [];
     $("browse-attrib").innerHTML = (credits.length ? `<p>Data: ${credits.map(esc).join(" · ")}</p>` : "") + notes.join("");
   }
@@ -804,15 +832,23 @@
   // something to draw: the built layers, or at least the rider's own library
   function browseReady() { const s = state.browse.sources; return !!s && (s.built || s.library_count > 0); }
 
+  // the view as [W, S, E, N] in -180..180: after panning across the antimeridian MapLibre
+  // reports longitudes of a world copy (e.g. 285 for -75); shift the box by whole turns so
+  // its centre is the wrapped centre, then clamp (a view wider than the world clamps to it)
+  function viewBbox() {
+    const bb = map.getBounds(), c = map.getCenter();
+    const shift = c.lng - c.wrap().lng;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    return [clamp(bb.getWest() - shift, -180, 180), clamp(bb.getSouth(), -90, 90), clamp(bb.getEast() - shift, -180, 180), clamp(bb.getNorth(), -90, 90)];
+  }
+
   async function loadBrowse() {
     const b = state.browse;
     if (!browseReady()) return;
     const srcs = wantedSources();
     if (b.abort) b.abort.abort();
     if (!srcs.length) { map.getSource("browse").setData(empty); b.shown = 0; renderBrowseStatus(); return; }
-    const bb = map.getBounds();
-    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-    const bbox = [clamp(bb.getWest(), -180, 180), clamp(bb.getSouth(), -90, 90), clamp(bb.getEast(), -180, 180), clamp(bb.getNorth(), -90, 90)].map((v) => v.toFixed(5)).join(",");
+    const bbox = viewBbox().map((v) => v.toFixed(5)).join(",");
     const q = new URLSearchParams({ bbox, zoom: map.getZoom().toFixed(1), sources: srcs.join(","), limit: "1500" });
     b.abort = new AbortController();
     try {
@@ -862,8 +898,26 @@
       <div class="src">My library (imported from ${esc(p.origin)})${p.attribution ? " · " + esc(p.attribution) : ""}</div>
       <button class="plan-loop">What to expect</button></div>`;
     trailPopup = new maplibregl.Popup({ closeButton: true, maxWidth: "270px" }).setLngLat(lngLat).setHTML(html).addTo(map);
+    fitPopup(trailPopup);
     trailPopup.on("close", () => { if (map.getLayer("browse-selected")) map.setFilter("browse-selected", ["==", ["get", "id"], ""]); });
     trailPopup.getElement().querySelector("button.plan-loop").addEventListener("click", () => { closeTrailPopup(); matchLibrary(p.library_id); });
+  }
+
+  // pan the map so a popup lies inside the visible map: inside the left / right / top edges,
+  // and above the bottom sheet on phones (a 270 px card on a 390 px screen can stick out)
+  function fitPopup(popup) {
+    const r = popup.getElement().getBoundingClientRect(), m = map.getContainer().getBoundingClientRect();
+    const pad = 8;
+    // phones: above the sheet and the (i) credits button that sits just above it
+    const ctl = map.getContainer().querySelector(".maplibregl-ctrl-bottom-right");
+    const ctlTop = ctl && ctl.childElementCount ? ctl.getBoundingClientRect().top : Infinity;
+    const bottom = window.innerWidth < 900 ? Math.min(m.bottom, $("panel").getBoundingClientRect().top, ctlTop) - 8 : m.bottom - pad;
+    let dx = 0, dy = 0;
+    if (r.width > m.width - 2 * pad || r.left < m.left + pad) dx = r.left - (m.left + pad);
+    else if (r.right > m.right - pad) dx = r.right - (m.right - pad);
+    if (r.top < m.top + pad) dy = r.top - (m.top + pad);
+    else if (r.bottom > bottom) dy = Math.min(r.bottom - bottom, r.top - (m.top + pad));
+    if (dx || dy) map.panBy([dx, dy], { duration: 250 });
   }
 
   function showTrailCard(p, lngLat) {
@@ -879,32 +933,41 @@
     const far = h ? milesBetween(h.lat, h.lon, lngLat.lat, lngLat.lng) : 0;
     const outside = h && far > (state.config.radius_miles || 10) * 0.95;
     const restricted = p.bike_use === "no" || p.bike_use === "restricted";
+    // another source that states something else for the same line (dedupe kept this one)
+    let conflicts = p.bike_use_conflicts;
+    if (typeof conflicts === "string") { try { conflicts = JSON.parse(conflicts); } catch (e) { conflicts = []; } }
+    const srcLabel = (id) => ((state.browse.sources.sources || []).find((s) => s.id === id) || {}).label || id;
+    const disagree = (Array.isArray(conflicts) ? conflicts : []).map((c) => `${srcLabel(c.source)} lists it as "${(BIKE_LABELS[c.bike_use] || c.bike_use).toLowerCase()}"`);
     const html = `<div class="trail-card"><b>${esc(p.name)}</b>
       <div class="meta">${meta}</div>
       <div class="status"><i class="sw ${esc(p.bike_use)}"></i>${esc(BIKE_LABELS[p.bike_use] || p.bike_use)}${esc(mtb)}</div>
       ${p.note ? `<div class="meta">${esc(p.note)}</div>` : ""}
+      ${disagree.length ? `<div class="meta conflict">Sources disagree: ${disagree.map(esc).join("; ")}.</div>` : ""}
       ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">More info ↗</a>` : ""}
       <div class="src">${esc(src.label || p.source)}${p.attribution ? " · " + esc(p.attribution) : ""}${p.fetched_at ? " · fetched " + esc(String(p.fetched_at).slice(0, 10)) : ""}</div>
       <button class="plan-loop" ${outside ? "disabled" : ""}>${outside ? `Outside the ${state.config.radius_miles}-mile routing area` : "Plan a loop through here"}</button>
       ${restricted && !outside ? `<div class="meta">The loop uses roads to get here; check access before riding the trail itself.</div>` : ""}
     </div>`;
     trailPopup = new maplibregl.Popup({ closeButton: true, maxWidth: "270px" }).setLngLat(lngLat).setHTML(html).addTo(map);
-    // on phones the bottom sheet can hide the card's button: pan the map up until it clears
-    const panelTop = $("panel").getBoundingClientRect().top;
-    const overlap = trailPopup.getElement().getBoundingClientRect().bottom - panelTop + 12;
-    if (window.innerWidth < 900 && overlap > 0) map.panBy([0, overlap], { duration: 250 });
+    // on phones the bottom sheet can hide the card's button and a screen edge can clip it
+    fitPopup(trailPopup);
     trailPopup.on("close", () => { if (map.getLayer("browse-selected")) map.setFilter("browse-selected", ["==", ["get", "id"], ""]); });
     const btn = trailPopup.getElement().querySelector("button.plan-loop");
     if (btn && !outside) btn.addEventListener("click", () => {
       closeTrailPopup();
-      planLoopThrough(lngLat.lat, lngLat.lng, p.name);
+      const at = lngLat.wrap();  // a tap on a world copy east of 180 would send lon > 180
+      planLoopThrough(at.lat, at.lng, p.name);
     });
   }
 
   // feed a tapped trail point into the loop generator as a must-visit point
-  function planLoopThrough(lat, lon, name) {
+  async function planLoopThrough(lat, lon, name) {
     setMustVisit({ lat, lon, name });
     showTab("loops");
+    // showTab scrolls the sheet to the top (the sliders); bring the "Through: <trail>" chip
+    // and, once found, the candidates into view instead
+    const toChip = () => $("content").scrollTo({ top: Math.max(0, $("must-visit").offsetTop - $("content").offsetTop - 8) });
+    toChip();
     const h = state.config.home;
     const d = milesBetween(h.lat, h.lon, lat, lon);
     // a loop through a point d miles away is at least ~2.8 d on real roads (2 d straight-line
@@ -916,7 +979,8 @@
       slider.dispatchEvent(new Event("input"));
       toast(`Distance raised to ${need} mi to reach ${name}`, 3500);
     }
-    generateLoops();
+    await generateLoops();
+    if (state.tab === "loops") toChip();
   }
 
   let mustVisitMarker = null;
@@ -935,13 +999,14 @@
 
   // ---------- "Open this view in…" ----------
   function linkoutUrl(tpl) {
-    const c = map.getCenter(), z = map.getZoom();
+    const c = map.getCenter().wrap(), z = map.getZoom();
     // MapLibre zoom is in 512-px tiles; most other maps count 256-px tiles (one level more)
     const vals = { lat: c.lat.toFixed(5), lon: c.lng.toFixed(5), z: (z + 1).toFixed(1), zi: String(Math.round(z + 1)), zgl: z.toFixed(1) };
     return tpl.replace(/\{(lat|lon|zi|zgl|z)\}/g, (_, k) => vals[k]);
   }
+  let linkoutReturn = null;
   function openLinkouts() {
-    const c = map.getCenter();
+    const c = map.getCenter().wrap();
     $("linkout-where").textContent = `Current view: ${c.lat.toFixed(4)}, ${c.lng.toFixed(4)} at zoom ${(map.getZoom() + 1).toFixed(1)}`;
     const list = $("linkout-list");
     list.innerHTML = "";
@@ -958,9 +1023,28 @@
       a.innerHTML = `<span>${esc(l.label)}</span><small>${positioned ? (l.verified ? "this view ↗" : "this view (unverified) ↗") : "opens its own view ↗"}</small>`;
       list.appendChild(a);
     });
+    linkoutReturn = document.activeElement;
     $("linkout-sheet").classList.add("on");
+    $("linkout-x").focus();
   }
-  function closeLinkouts() { $("linkout-sheet").classList.remove("on"); }
+  function closeLinkouts() {
+    if (!$("linkout-sheet").classList.contains("on")) return;
+    $("linkout-sheet").classList.remove("on");
+    if (linkoutReturn && linkoutReturn.focus) linkoutReturn.focus();
+    linkoutReturn = null;
+  }
+  // a modal dialog: Escape closes it, Tab stays inside it
+  document.addEventListener("keydown", (e) => {
+    if (!$("linkout-sheet").classList.contains("on")) return;
+    if (e.key === "Escape") { e.preventDefault(); closeLinkouts(); return; }
+    if (e.key !== "Tab") return;
+    const els = [...$("linkout-sheet").querySelectorAll("a[href], button")];
+    if (!els.length) return;
+    const first = els[0], last = els[els.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    else if (!els.includes(document.activeElement)) { e.preventDefault(); first.focus(); }
+  });
 
   // ---------- personal route library ----------
   const KIND_TEXT = { own_ride: "ride I did", saved_route: "saved route", club_route: "club route" };
@@ -1099,5 +1183,5 @@
   }
 
   // expose for the Playwright script / debugging
-  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab, loadBrowse, showTrailCard, planLoopThrough, openLinkouts, linkoutUrl, showRoute, loadLibrary, matchLibrary, importFiles, highlightNote };
+  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab, loadBrowse, showTrailCard, planLoopThrough, openLinkouts, closeLinkouts, linkoutUrl, viewBbox, fitPopup, showRoute, loadLibrary, matchLibrary, importFiles, highlightNote };
 })();

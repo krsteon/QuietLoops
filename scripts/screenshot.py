@@ -238,8 +238,18 @@ def run_browse(page: Page, label: str) -> None:
     assert hit, "no bike-legal trail on screen to tap"
     page.mouse.click(hit["x"], hit["y"])
     page.wait_for_selector(".trail-card", timeout=10_000)
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(700)  # fitPopup pans the card into view (250 ms)
     capture(page, "06-trail-card", label)
+    # the whole card is inside the map: not clipped by a screen edge or under the sheet
+    fit = page.evaluate(
+        "(() => { const r = document.querySelector('.maplibregl-popup-content')"
+        ".getBoundingClientRect(), m = document.getElementById('map').getBoundingClientRect(),"
+        " p = document.getElementById('panel').getBoundingClientRect();"
+        " const bottom = window.innerWidth < 900 ? Math.min(m.bottom, p.top) : m.bottom;"
+        " return {ok: r.left >= m.left && r.right <= m.right && r.top >= m.top"
+        " && r.bottom <= bottom + 1, r: [r.left, r.top, r.right, r.bottom]}; })()"
+    )
+    assert fit["ok"], f"trail card clipped: {fit}"
     card = page.inner_text(".trail-card")
     print(f"{label}: tapped trail {hit['name']!r}; card: {card.splitlines()[0]!r}")
     page.click(".trail-card button.plan-loop")
@@ -251,6 +261,20 @@ def run_browse(page: Page, label: str) -> None:
     )
     page.wait_for_timeout(1200)
     capture(page, "07-loop-through-trail", label)
+    # the sheet shows the "Through: <trail>" chip and the candidates, not the sliders
+    chip = page.evaluate(
+        "(() => { const c = document.getElementById('content').getBoundingClientRect(),"
+        " r = document.getElementById('must-visit').getBoundingClientRect(),"
+        " k = document.querySelector('.cand').getBoundingClientRect();"
+        " return r.top >= c.top - 1 && r.bottom <= c.bottom && k.top < c.bottom; })()"
+    )
+    assert chip, "the must-visit chip / candidates are not in view after planning"
+    # trails are drawn in the Trails tab only (by default), and the legend says so
+    hidden = page.evaluate(
+        "window.quietloops.map.getLayoutProperty('browse-yes', 'visibility') === 'none'"
+        " && document.getElementById('legend-trails').style.display === 'none'"
+    )
+    assert hidden, "trail lines still drawn over the Loops tab"
     n = page.evaluate("document.querySelectorAll('.cand').length")
     first = page.evaluate("window.quietloops.state.candidates[0].distance_mi")
     print(f"{label}: {n} loop candidates through the trail point, first {first} mi")
@@ -264,7 +288,44 @@ def run_browse(page: Page, label: str) -> None:
     assert links and all(u.startswith("https://") for u in links), links
     assert not any("{" in u for u in links), links  # every placeholder filled
     print(f"{label}: open-this-view-in lists {len(links)} links")
-    page.click("#linkout-close")
+    # the close controls are inside the visible card, and Escape closes the dialog
+    seen = page.evaluate(
+        "(() => { const c = document.querySelector('#linkout-sheet .card').getBoundingClientRect();"
+        " return ['linkout-x', 'linkout-close'].every(id => { const r ="
+        " document.getElementById(id).getBoundingClientRect();"
+        " return r.top >= c.top && r.bottom <= c.bottom && r.bottom <= window.innerHeight; }); })()"
+    )
+    assert seen, "the dialog's close buttons are outside the visible card"
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#linkout-sheet.on", state="detached", timeout=2_000)
+    # a world copy east of the antimeridian still asks /browse for a valid box
+    bb = page.evaluate(
+        "(() => { const m = window.quietloops.map, c = m.getCenter(), z = m.getZoom();"
+        " m.jumpTo({center: [c.lng + 360, c.lat]}); const b = window.quietloops.viewBbox();"
+        " m.jumpTo({center: [c.lng, c.lat], zoom: z}); return b; })()"
+    )
+    assert -180 <= bb[0] < bb[2] <= 180, bb
+    # attribution: full line on desktop; on a phone above the bottom sheet
+    att = page.evaluate(
+        "(() => { const a = document.querySelector('.maplibregl-ctrl-attrib');"
+        " const r = a.getBoundingClientRect(), p = document.getElementById('panel')"
+        ".getBoundingClientRect(); return {compact: a.classList.contains('maplibregl-compact'),"
+        " text: a.innerText, above: window.innerWidth >= 900 || r.bottom <= p.top + 1}; })()"
+    )
+    assert att["above"] and (label == "phone" or not att["compact"]), att
+    assert "OpenStreetMap" in att["text"] or att["compact"], att
+    # a transparent overlay draws under the tapped-trail highlight (on, check order, off)
+    page.click("#tab-trails")
+    chip = page.locator('#overlay-chips [data-overlay="waymarked_cycling"]')
+    if chip.count():
+        chip.click()
+        order = page.evaluate(
+            "(() => { const ids = window.quietloops.map.getStyle().layers.map(l => l.id);"
+            " return [ids.indexOf('ov-waymarked_cycling-layer'),"
+            " ids.indexOf('browse-selected')]; })()"
+        )
+        chip.click()
+        assert 0 <= order[0] < order[1], order
 
 
 def run_library(page: Page, label: str, gpx: dict) -> None:
