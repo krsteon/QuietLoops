@@ -1,6 +1,6 @@
 /* QuietLoops frontend: MapLibre map + loop panel + manual via-points + route card with
-   "What to expect" + trails & routes browse layer + "Open this view in…" link-outs
-   + personal route library (import files / links, match, explain). */
+   "What to expect" and car-free options + trails & routes browse layer + "Open this view
+   in…" link-outs + personal route library (import files / links, match, explain). */
 (function () {
   "use strict";
 
@@ -8,7 +8,9 @@
   const $ = (id) => document.getElementById(id);
   const state = {
     config: null,
-    prefs: { hill_tolerance: 0.5, stress_cap: 4 },
+    prefs: { hill_tolerance: 0.5, stress_cap: 4, carfree: 0.5 },
+    originalRoute: null,  // the route a car-free version replaced ("Back to original")
+    cfSelected: null,     // id of the car-free option shown on the map
     mode: "loop",
     candidates: [],
     selected: null,       // route dict currently drawn
@@ -219,6 +221,14 @@
       },
       paint: { "text-color": "#1d1d1f", "text-halo-color": "rgba(255,255,255,0.92)", "text-halo-width": 2 },
     });
+    // car-free options: a dashed preview of the tapped variant (under the browse highlight)
+    // and numbered teal markers at each tap-in point (above everything, >= 28 px to tap)
+    map.addSource("carfree-preview", { type: "geojson", data: empty });
+    map.addLayer({ id: "carfree-preview-casing", type: "line", source: "carfree-preview", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#fff", "line-width": 10, "line-opacity": 0.95 } }, "browse-selected");
+    map.addLayer({ id: "carfree-preview-line", type: "line", source: "carfree-preview", layout: { "line-cap": "butt", "line-join": "round" }, paint: { "line-color": CF_COLOR, "line-width": 6, "line-dasharray": [1.4, 0.9] } }, "browse-selected");
+    map.addSource("carfree-options", { type: "geojson", data: empty });
+    map.addLayer({ id: "carfree-options-circle", type: "circle", source: "carfree-options", paint: { "circle-radius": 14, "circle-color": CF_COLOR, "circle-stroke-color": "#fff", "circle-stroke-width": 2.5 } });
+    map.addLayer({ id: "carfree-options-num", type: "symbol", source: "carfree-options", layout: { "text-field": ["get", "n"], "text-font": ["Noto Sans Regular"], "text-size": 14, "text-allow-overlap": true, "text-ignore-placement": true }, paint: { "text-color": "#fff" } });
 
     await loadConfig();
     await loadBans();
@@ -227,6 +237,9 @@
     map.on("click", "stress-line", onRoadClick);
     map.on("mouseenter", "stress-line", () => (map.getCanvas().style.cursor = "pointer"));
     map.on("mouseleave", "stress-line", () => (map.getCanvas().style.cursor = ""));
+    map.on("click", (e) => { const id = cfMarkerAt(e); if (id) { e.originalEvent._cfHit = true; selectOption(id, true); } });
+    map.on("mouseenter", "carfree-options-circle", () => (map.getCanvas().style.cursor = "pointer"));
+    map.on("mouseleave", "carfree-options-circle", () => (map.getCanvas().style.cursor = ""));
     map.on("click", onMapClick);
     map.on("click", onBrowseClick);
     map.on("moveend", scheduleBrowse);
@@ -283,6 +296,17 @@
     document.querySelectorAll("#mode button").forEach((x) => x.classList.toggle("on", x === b));
     state.mode = b.dataset.v;
   }));
+  // car-free paths: Off / Prefer / Seek out (remembered); Manual mode uses the same value
+  function setCarfree(v, save) {
+    state.prefs.carfree = v;
+    document.querySelectorAll("#carfree button").forEach((x) => x.classList.toggle("on", parseFloat(x.dataset.v) === v));
+    if (save) remember("carfree", v);
+  }
+  setCarfree([0, 0.5, 1].includes(recall("carfree", 0.5)) ? recall("carfree", 0.5) : 0.5, false);
+  document.querySelectorAll("#carfree button").forEach((b) => b.addEventListener("click", () => {
+    setCarfree(parseFloat(b.dataset.v), true);
+    if (state.vias.length) rerouteManual();
+  }));
   document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
   $("handle").addEventListener("click", () => $("panel").classList.toggle("collapsed"));
   // the map's bottom controls (attribution) sit above the phone's bottom sheet; the sheet
@@ -313,6 +337,7 @@
       const data = await (await api("/loops", body)).json();
       state.candidates = data.candidates;
       renderCandidates();
+      renderCarfreeHint(data.carfree_hint);
       if (state.candidates.length) selectCandidate(0);
       else toast("No loops found; try another distance or direction.");
     } catch (e) {
@@ -327,7 +352,18 @@
     return {
       hill_tolerance: parseFloat($("hills").value),
       stress_cap: state.prefs.stress_cap,
+      carfree: state.prefs.carfree,
     };
+  }
+
+  // "No car-free path fits this loop from home. Nearest: …" under the candidates
+  function renderCarfreeHint(h) {
+    const box = $("carfree-hint");
+    box.style.display = h ? "block" : "none";
+    if (!h) return;
+    const via = h.via_road ? ` (via ${h.via_road}, busy)` : "";
+    $("carfree-hint-text").textContent = `No car-free path fits this loop from home. Nearest: ${h.trail}, ${h.by_road_mi.toFixed(1)} mi by quiet roads${via}`;
+    $("carfree-hint-plan").onclick = () => planLoopThrough(h.lat, h.lon, h.trail);
   }
 
   function ltsBar(m) {
@@ -353,11 +389,15 @@
       const div = document.createElement("div");
       div.className = "cand";
       div.dataset.index = i;
-      const viol = c.violations.length ? `<div class="viol">⚠ ${c.violations.map((v) => `${v.road} ${v.miles} mi`).join(", ")}</div>` : "";
+      const viol = c.violations.length ? `<div class="viol">⚠ ${c.violations.map((v) => `${esc(v.road)} ${v.miles} mi`).join(", ")}</div>` : "";
+      const chips = [];
+      if ((c.carfree_miles || 0) >= 0.1) chips.push(`<span class="cf-chip">${c.carfree_miles.toFixed(1)} mi car-free</span>`);
+      const nOpt = ((c.trail_options || {}).options || []).length;
+      if (nOpt) chips.push(`<span class="cf-chip opt">${nOpt === 1 ? "trail option" : nOpt + " trail options"}</span>`);
       div.innerHTML = `
-        <div class="title"><span>#${c.rank} ${c.name}</span><span>${c.distance_mi.toFixed(1)} mi</span></div>
+        <div class="title"><span>#${c.rank} ${esc(c.name)}</span><span>${c.distance_mi.toFixed(1)} mi</span></div>
         <div class="stats">${c.gain_ft} ft gain · max ${c.max_grade_pct}% · ${c.turn_count} turns · ${c.crossings} crossings</div>
-        ${ltsBar(c.miles_by_lts)}${ltsNums(c.miles_by_lts)}${viol}${miniProfile(c.profile)}
+        ${ltsBar(c.miles_by_lts)}${ltsNums(c.miles_by_lts)}${chips.length ? `<div class="chipline">${chips.join("")}</div>` : ""}${viol}${miniProfile(c.profile)}
         <div class="reasons">${c.reasons.join(" · ")}</div>`;
       div.addEventListener("click", () => selectCandidate(i));
       box.appendChild(div);
@@ -371,7 +411,11 @@
 
   // ---------- route drawing + card ----------
   function showRoute(route, opts) {
+    // a car-free version keeps the route it replaced; anything else starts afresh
+    if (!(opts && opts.applied)) state.originalRoute = null;
     state.selected = route;
+    state.cfSelected = null;
+    drawCarfree(route);
     const segs = route && route.segments && route.segments.length ? route.segments : (route ? [{ lts: 0, banned: false, coords: route.geometry }] : []);
     const fc = { type: "FeatureCollection", features: segs.map((s) => ({ type: "Feature", geometry: { type: "LineString", coordinates: s.coords }, properties: { lts: s.lts, banned: s.banned } })) };
     map.getSource("route").setData(fc);
@@ -383,7 +427,7 @@
   function fitCoords(coords, maxZoom) {
     const b = coords.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(coords[0], coords[0]));
     const wide = window.innerWidth >= 900;
-    map.fitBounds(b, { padding: wide ? 60 : { top: 70, bottom: window.innerHeight * 0.48, left: 30, right: 30 }, duration: 500, maxZoom: maxZoom || 18 });
+    map.fitBounds(b, { padding: wide ? 60 : { top: 110, bottom: window.innerHeight * 0.48, left: 30, right: 30 }, duration: 500, maxZoom: maxZoom || 18 });
   }
 
   function renderRouteCard(r) {
@@ -391,6 +435,8 @@
     $("route-card").style.display = r ? "block" : "none";
     if (!r) return;
     $("route-name").textContent = r.name || "Route";
+    $("cf-applied").style.display = state.originalRoute ? "block" : "none";
+    if (state.originalRoute) $("cf-applied-text").textContent = `Car-free version: ${r.cf_trail || "car-free path"} ·`;
     $("r-dist").textContent = r.distance_mi.toFixed(1);
     $("r-gain").textContent = r.gain_ft;
     $("r-grade").textContent = r.max_grade_pct + "%";
@@ -406,6 +452,7 @@
     if (r.reasons) extras.push(r.reasons.join(" · "));
     if (r.match) extras.push(`track matched ${Math.round(r.match.quality * 100)}% (${r.match.matched_mi} of ${r.match.track_mi} mi)`);
     $("r-extra").textContent = extras.join(" · ");
+    renderCarfreeOptions(r);
     renderExpect(r);
     renderProfile(r.profile);
     const turns = r.turns.filter((t) => t.type !== "finish");
@@ -414,6 +461,125 @@
       + `<li><span class="at">${r.distance_mi.toFixed(1)} mi</span><span class="dir">finish</span><span>${r.library_id ? "end of the track" : "back home"}</span></li>`;
     $("export-gpx").onclick = () => exportGpx(r);
     $("fit-route").onclick = () => fitRoute(r);
+  }
+
+  // ---------- car-free options (tap-ins onto rail-trails, greenways, bike paths) ----------
+  const CF_COLOR = "#00796b";
+  function cfOptions(r) { return (r && r.trail_options && r.trail_options.options) || []; }
+  function drawCarfree(r) {
+    const src = map.getSource("carfree-options");
+    if (!src) return;
+    const features = cfOptions(r).map((o) => ({ type: "Feature", geometry: { type: "Point", coordinates: [o.tap[1], o.tap[0]] }, properties: { id: o.id, n: String(o.n) } }));
+    src.setData({ type: "FeatureCollection", features });
+    map.getSource("carfree-preview").setData(empty);
+  }
+  function statLine(o) {
+    const sign = (v) => (v > 0 ? "+" : v < 0 ? "−" : "±");
+    const bits = [`${sign(o.added_mi)}${Math.abs(o.added_mi).toFixed(1)} mi`, `${o.carfree_gain_mi.toFixed(1)} mi car-free`];
+    if (o.lts34_removed_mi >= 0.05) bits.push(`−${o.lts34_removed_mi.toFixed(1)} mi LTS 3-4`);
+    if (o.gain_change_ft) bits.push(`${sign(o.gain_change_ft)}${Math.abs(o.gain_change_ft)} ft`);
+    return bits.join(" · ");
+  }
+  function flagsOf(o) {
+    const f = [];
+    if (o.unverified) f.push("bike access not confirmed: check signs");
+    if (o.sidepath) f.push("path beside the road: watch driveways");
+    return f.map((x) => `<span class="cf-flag">⚠ ${esc(x)}</span>`).join(" ");
+  }
+  function renderCarfreeOptions(r) {
+    const box = $("r-cf"), list = $("r-cf-list"), near = $("r-cf-nearest");
+    const tos = r.trail_options || null;
+    const opts = cfOptions(r);
+    list.innerHTML = "";
+    near.innerHTML = "";
+    const nearest = tos && tos.nearest;
+    box.style.display = opts.length || nearest || (tos && tos.note) ? "block" : "none";
+    if (!opts.length) {
+      if (nearest) {
+        const via = nearest.via_road ? ` (via ${esc(nearest.via_road)}, busy)` : "";
+        near.innerHTML = `Nearest car-free path: ${esc(nearest.trail)}, ${nearest.by_road_mi.toFixed(1)} mi away by quiet roads${via}<br><button class="small" id="cf-plan">Plan a loop through it</button>`;
+        $("cf-plan").onclick = () => planLoopThrough(nearest.lat, nearest.lon, nearest.trail);
+      } else if (tos && tos.note) {
+        near.textContent = `Car-free options ${tos.note}.`;
+      }
+      return;
+    }
+    // one card per trail; a trail with both kinds gets "Ride through" and "Out and back"
+    const groups = [];
+    opts.forEach((o) => {
+      const g = groups.find((x) => x.trail === o.trail);
+      if (g) g.opts.push(o); else groups.push({ trail: o.trail, cls: o.cls, label: o.label, opts: [o] });
+    });
+    groups.forEach((g) => {
+      const div = document.createElement("div");
+      div.className = "cf-opt";
+      div.dataset.ids = g.opts.map((o) => o.id).join(" ");
+      const rows = g.opts.map((o) => {
+        const btn = g.opts.length > 1 ? (o.kind === "through" ? "Ride through" : "Out and back") : "Use this version";
+        return `<div class="row2" data-id="${esc(o.id)}"><span class="cf-badge">${o.n}</span><div>
+          <div class="txt">${esc(o.text)}</div><div class="stat">${esc(statLine(o))}</div>${flagsOf(o)}
+          <div><button class="use" data-use="${esc(o.id)}">${btn}</button></div></div></div>`;
+      }).join("");
+      div.innerHTML = `<div class="head"><i class="tier t${g.cls}"></i>${esc(g.trail)} <small class="hint" style="margin:0">${esc(g.label)}</small></div>${rows}`;
+      div.querySelectorAll(".row2").forEach((row) => row.addEventListener("click", (e) => {
+        if (e.target.dataset.use) return;
+        selectOption(row.dataset.id, false);
+      }));
+      div.querySelectorAll("button[data-use]").forEach((b) => b.addEventListener("click", () => applyOption(b.dataset.use)));
+      list.appendChild(div);
+    });
+  }
+  // draw the variant's changed stretch (dashed teal), bring its card into view, fit the map
+  function selectOption(id, fromMap) {
+    const r = state.selected;
+    const o = cfOptions(r).find((x) => x.id === id);
+    if (!o) return;
+    state.cfSelected = id;
+    map.getSource("carfree-preview").setData(o.preview && o.preview.length > 1 ? { type: "Feature", geometry: { type: "LineString", coordinates: o.preview }, properties: {} } : empty);
+    document.querySelectorAll(".cf-opt").forEach((d) => d.classList.toggle("on", d.dataset.ids.split(" ").includes(id)));
+    if (fromMap && state.tab !== "route") showTab("route");
+    const row = document.querySelector(`.cf-opt .row2[data-id="${id}"]`);
+    const card = row && row.closest(".cf-opt");
+    if (card) {
+      const c = $("content"), top = card.getBoundingClientRect().top - c.getBoundingClientRect().top + c.scrollTop - 8;
+      c.scrollTo({ top: Math.max(0, top) });
+    }
+    if (o.preview && o.preview.length > 1) fitCoords(o.preview, 16);
+  }
+  async function applyOption(id) {
+    const r = state.selected;
+    const o = cfOptions(r).find((x) => x.id === id);
+    if (!o) return;
+    const original = state.originalRoute || r;
+    const base = (original.name || "Route").replace(/ \+ .*$/, "");
+    busy(true, "Building the car-free version…");
+    try {
+      const res = await fetch("/route", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: o.path, protect: o.protect || [], prefs: currentPrefs(), name: `${base} + ${o.trail}` }) });
+      if (res.status === 409) { toast("This route is out of date; plan it again.", 4000); return; }
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+      const v = await res.json();
+      v.cf_trail = o.trail;
+      state.originalRoute = original;
+      showRoute(v, { applied: true, fit: true });
+      $("content").scrollTo({ top: 0 });  // the "Car-free version · Back to original" header
+      toast(`Car-free version: ${o.trail}`);
+    } catch (e) { toast("Could not build that version: " + e.message, 4000); }
+    finally { busy(false); }
+  }
+  function backToOriginal() {
+    const o = state.originalRoute;
+    if (!o) return;
+    state.originalRoute = null;
+    showRoute(o, { fit: true });
+    $("content").scrollTo({ top: 0 });
+  }
+  $("cf-back").addEventListener("click", backToOriginal);
+  // a tap on a numbered marker selects that option (and nothing else: no via-point, no card)
+  function cfMarkerAt(e) {
+    if (!map.getLayer("carfree-options-circle")) return null;
+    const p = e.point, pad = 4;
+    const hits = map.queryRenderedFeatures([[p.x - pad, p.y - pad], [p.x + pad, p.y + pad]], { layers: ["carfree-options-circle"] });
+    return hits.length ? hits[0].properties.id : null;
   }
 
   // ---------- What to expect ----------
@@ -432,6 +598,7 @@
       li.textContent = n.text;
       li.addEventListener("click", () => {
         list.querySelectorAll("li").forEach((x) => x.classList.toggle("on", x === li));
+        if (n.option_id) { selectOption(n.option_id, true); return; }
         highlightNote(r, n);
       });
       list.appendChild(li);
@@ -520,7 +687,7 @@
 
   function onMapClick(e) {
     if (!manualActive()) return;
-    if (e.defaultPrevented || (e.originalEvent && e.originalEvent._roadHit)) return;
+    if (e.defaultPrevented || (e.originalEvent && (e.originalEvent._roadHit || e.originalEvent._cfHit))) return;
     addVia(e.lngLat.lat, e.lngLat.lng);
   }
 
@@ -572,6 +739,7 @@
   // ---------- road tap: ban / prefer ----------
   function onRoadClick(e) {
     if (!manualActive()) return;
+    if (cfMarkerAt(e)) return;  // a car-free option marker sits on top of the road
     const f = e.features && e.features[0];
     if (!f) return;
     e.originalEvent._roadHit = true; e._roadHit = true;
@@ -880,6 +1048,7 @@
   // trail layer is only drawn there); in every other tab a tap near a trail line opens its card.
   function onBrowseClick(e) {
     if (manualActive()) return;  // hidden layers (toggle off, other tab) return no hits
+    if (cfMarkerAt(e)) return;
     const p = e.point, pad = 8;
     const hits = map.queryRenderedFeatures([[p.x - pad, p.y - pad], [p.x + pad, p.y + pad]], { layers: BROWSE_LINES });
     if (!hits.length) return;
@@ -1194,5 +1363,5 @@
   }
 
   // expose for the Playwright script / debugging
-  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab, loadBrowse, showTrailCard, planLoopThrough, openLinkouts, closeLinkouts, linkoutUrl, viewBbox, fitPopup, showRoute, loadLibrary, matchLibrary, importFiles, highlightNote };
+  window.quietloops = { state, map, generateLoops, selectCandidate, addVia, showTab, loadBrowse, showTrailCard, planLoopThrough, openLinkouts, closeLinkouts, linkoutUrl, viewBbox, fitPopup, showRoute, loadLibrary, matchLibrary, importFiles, highlightNote, selectOption, applyOption, backToOriginal, setCarfree };
 })();

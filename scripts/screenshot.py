@@ -2,7 +2,9 @@
 generate a 10-mile loop, select the first candidate, exercise manual via-points,
 browse the trails & routes layer (tap a trail, plan a loop through it, open the
 "Open this view in..." sheet), import a GPX of the first loop through the Library tab, match
-it and show its "What to expect" notes, and save screenshots to docs/screenshots/.
+it and show its "What to expect" notes, show the car-free options of a manual route (numbered
+markers, dashed preview), apply one and go back, generate 15-mile loops with "Seek out", and
+save screenshots to docs/screenshots/.
 
 The server's route library is an empty temporary folder (QUIETLOOPS_LIBRARY_DIR), so the
 committed screenshots never show the rider's own rides and the run never writes into
@@ -179,6 +181,7 @@ def run_size(browser, base: str, label: str, size: tuple[int, int]) -> None:
     )
     run_browse(page, label)
     run_library(page, label, gpx)
+    run_carfree(page, label, home)
     ctx.close()
 
 
@@ -431,6 +434,104 @@ def run_library(page: Page, label: str, gpx: dict) -> None:
         f"async () => (await fetch('/library/{eid}', {{method: 'DELETE'}})).status"
     )
     assert gone == 200, gone
+
+
+# the manual route of the real-graph acceptance test: home -> two points in the Pompton Valley
+# Rail Trail pocket -> home
+CARFREE_VIAS = [(40.965, -74.30), (40.975, -74.28)]
+
+
+def run_carfree(page: Page, label: str, home: dict) -> None:
+    """Car-free options on a manual route, apply one (desktop), Seek out loops (desktop)."""
+    page.click("#tab-manual")
+    page.wait_for_timeout(300)
+    page.evaluate(
+        "window.quietloops.state.vias.forEach(v => v.marker.remove());"
+        "window.quietloops.state.vias = []; window.quietloops.showRoute(null)"
+    )
+    for lat, lon in CARFREE_VIAS:
+        page.evaluate("([lat, lon]) => window.quietloops.addVia(lat, lon)", [lat, lon])
+    page.wait_for_function(
+        "(() => { const s = window.quietloops.state.selected;"
+        " return !!s && Array.isArray(s.snapped) && s.snapped.length === 4"
+        " && !!s.trail_options; })()",
+        timeout=60_000,
+    )
+    page.wait_for_function("document.getElementById('busy').style.display === 'none'")
+    opts = page.evaluate("window.quietloops.state.selected.trail_options.options")
+    assert len(opts) >= 1, "the manual route has no car-free options"
+    page.click("#tab-route")
+    page.wait_for_selector("#r-cf .cf-opt", timeout=10_000)
+    page.evaluate("(id) => window.quietloops.selectOption(id, false)", opts[0]["id"])
+    page.wait_for_timeout(1500)  # fit + tiles
+    markers = page.evaluate(
+        "window.quietloops.map.queryRenderedFeatures({layers: ['carfree-options-circle']}).length"
+    )
+    preview = page.evaluate("window.quietloops.map.querySourceFeatures('carfree-preview').length")
+    assert markers >= 1 and preview >= 1, (markers, preview)
+    # phones: the marker sits above the bottom sheet, where it can be tapped
+    if label == "phone":
+        above = page.evaluate(
+            "(() => { const m = window.quietloops.map, f = m.queryRenderedFeatures("
+            "{layers: ['carfree-options-circle']}); const sheet = document.getElementById('panel')"
+            ".getBoundingClientRect().top; return f.some(x => m.project(x.geometry.coordinates).y"
+            " + m.getCanvas().getBoundingClientRect().top < sheet - 14); })()"
+        )
+        assert above, "no car-free marker above the bottom sheet"
+    print(f"{label}: car-free options: " + " | ".join(o["text"] for o in opts))
+    capture(page, "10-carfree-option", label)
+    if label != "desktop":
+        return
+    before = page.evaluate("window.quietloops.state.selected.distance_mi")
+    page.click(f'#r-cf button[data-use="{opts[0]["id"]}"]')
+    page.wait_for_function(
+        "!!window.quietloops.state.originalRoute"
+        " && document.getElementById('busy').style.display === 'none'",
+        timeout=30_000,
+    )
+    page.wait_for_timeout(1200)
+    after = page.evaluate("window.quietloops.state.selected.distance_mi")
+    assert after != before, (before, after)
+    assert page.locator("#cf-back").is_visible(), "no Back to original button"
+    name = page.evaluate("window.quietloops.state.selected.name")
+    print(f"{label}: applied {name!r}: {before} -> {after} mi")
+    capture(page, "11-carfree-applied", label)
+    page.click("#cf-back")
+    page.wait_for_timeout(500)
+    back = page.evaluate("window.quietloops.state.selected.distance_mi")
+    assert back == before, (before, back)
+    assert not page.locator("#cf-back").is_visible()
+
+    # loops: 15 miles, Seek out
+    page.evaluate(
+        "window.quietloops.state.vias.forEach(v => v.marker.remove());"
+        "window.quietloops.state.vias = []"
+    )
+    page.click("#tab-loops")
+    # the "Plan a loop through here" point from the trails step would steer these loops
+    if page.locator("#must-visit-clear").is_visible():
+        page.click("#must-visit-clear")
+    page.click('#carfree button[data-v="1"]')
+    page.evaluate(
+        "document.getElementById('distance').value = 15;"
+        "document.getElementById('distance').dispatchEvent(new Event('input'))"
+    )
+    page.click("#generate")
+    page.wait_for_function(
+        "document.getElementById('busy').style.display === 'none'"
+        " && document.querySelectorAll('.cand').length > 0",
+        timeout=120_000,
+    )
+    chips = page.eval_on_selector_all(".cand .cf-chip", "els => els.map(e => e.textContent)")
+    assert any("mi car-free" in c for c in chips), chips
+    i = page.evaluate("window.quietloops.state.candidates.findIndex(c => c.carfree_miles >= 0.1)")
+    page.click(f".cand >> nth={i}")
+    page.wait_for_timeout(1200)
+    page.locator(f".cand >> nth={i}").scroll_into_view_if_needed()
+    print(f"{label}: Seek out 15 mi chips: {chips}")
+    capture(page, "12-carfree-seek", label)
+    # leave the remembered preference at the default for the next run
+    page.click('#carfree button[data-v="0.5"]')
 
 
 def main() -> None:
