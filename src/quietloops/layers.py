@@ -35,8 +35,8 @@ log = logging.getLogger(__name__)
 
 BIKE_USES = ("yes", "unverified", "no", "restricted")
 KINDS = ("trail", "designated_route", "tour")
-# when a trail has both a general and a mountain-bike flag, the more permissive one wins
-_PERMISSIVE = {"yes": 2, "unverified": 1, "no": 0}
+# bike_use values a dedupe conflict is recorded for ("unverified" says nothing)
+_STATED = {"yes", "no", "restricted"}
 
 
 # ---------- fetching ----------
@@ -155,10 +155,18 @@ def load_arcgis_source(
     if path.exists() and not refresh:
         return _read_cache(path, bbox)
     if fetcher is None:
+        if path.exists():
+            return _read_cache(path, bbox)
         raise RuntimeError("no cached file and no fetcher")
-    feats = fetch_arcgis(
-        src["url"], bbox, fetcher, int(src.get("page_size", 2000)), src.get("where", "1=1")
-    )
+    try:
+        feats = fetch_arcgis(
+            src["url"], bbox, fetcher, int(src.get("page_size", 2000)), src.get("where", "1=1")
+        )
+    except Exception as e:  # noqa: BLE001 - a failed refresh must not throw away good data
+        if not path.exists():
+            raise
+        log.warning("%s: refresh failed (%s); using the cached copy", src["id"], e)
+        return _read_cache(path, bbox)
     log.info("%s: downloaded %d features", src["id"], len(feats))
     return _write_cache(path, feats, bbox, src["url"])
 
@@ -204,23 +212,35 @@ def parse_kml(data: bytes | str) -> dict:
 def load_njdot_source(
     src: dict, settings: Settings, bbox, fetcher: Fetcher | None, refresh: bool
 ) -> dict:
-    """One feature per tour KML; each KML is cached under data/raw/layers/<id>/."""
+    """One feature per tour KML; each KML is cached under data/raw/layers/<id>/.
+
+    A tour is "Name" (page and KML share the name) or {page, kml} when NJDOT named the KML
+    differently from the guide page (e.g. BrickSandyHook.html -> bricksandyhook.kml).
+    """
     folder = settings.layers_raw_dir / src["id"]
     feats = []
-    for tour in src.get("tours", []):
-        path = folder / f"{tour}.kml"
-        if not path.exists() or refresh:
-            if fetcher is None:
-                log.warning("%s: %s not cached and no fetcher; skipped", src["id"], tour)
-                continue
+    for entry in src.get("tours", []):
+        if isinstance(entry, dict):
+            tour, kml = str(entry["page"]), str(entry.get("kml") or entry["page"])
+        else:
+            tour = kml = str(entry)
+        names = {"tour": kml, "kml": kml, "page": tour}
+        path = folder / f"{kml}.kml"
+        if (not path.exists() or refresh) and fetcher is not None:
             try:
-                data = fetcher.get_bytes(src["url"].format(tour=tour))
+                data = fetcher.get_bytes(src["url"].format(**names))
                 ET.fromstring(data)  # refuse to cache an HTML error page
             except Exception as e:  # noqa: BLE001 - one bad tour must not stop the rest
-                log.warning("%s: could not fetch %s (%s); skipped", src["id"], tour, e)
-                continue
-            folder.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+                # on a refresh the cached copy (if any) is kept and parsed below
+                cached = "using the cached copy" if path.exists() else "skipped"
+                log.warning("%s: could not fetch %s (%s); %s", src["id"], tour, e, cached)
+            else:
+                folder.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        if not path.exists():
+            if fetcher is None:
+                log.warning("%s: %s not cached and no fetcher; skipped", src["id"], tour)
+            continue
         parsed = parse_kml(path.read_bytes())
         if not parsed["lines"]:
             log.warning("%s: %s has no LineString; skipped", src["id"], tour)
@@ -233,7 +253,7 @@ def load_njdot_source(
                     "source_id": tour,
                     "name": parsed["name"] or tour,
                     "description": parsed["description"],
-                    "url": src["page_url"].format(tour=tour) if src.get("page_url") else None,
+                    "url": src["page_url"].format(**names) if src.get("page_url") else None,
                     "fetched_at": time.strftime(
                         "%Y-%m-%dT%H:%M:%S", time.localtime(path.stat().st_mtime)
                     ),
@@ -243,19 +263,44 @@ def load_njdot_source(
     return {"type": "FeatureCollection", "features": feats}
 
 
-def load_osm_relations(src: dict, settings: Settings, bbox) -> dict:
-    """type=route relations with route in src.routes from the cached PBF, any network tag.
+def bike_route_values(route: Any, wanted: Iterable[str], aliases: dict | None = None) -> list:
+    """The wanted route values in an OSM route tag, which may list several uses.
 
-    The whole extract is scanned (a few seconds) and then filtered to the area, because
-    pyrosm's bbox mode returns relations crossing the edge with incomplete geometry.
+    Shared trails are often one relation tagged route=hiking;mtb or hiking;horse;bicycle
+    (sometimes with commas); aliases map spellings like "biking" to a wanted value.
+    """
+    if not isinstance(route, str):
+        return []
+    aliases = {str(k).lower(): str(v) for k, v in (aliases or {}).items()}
+    wanted = list(wanted)
+    out: list[str] = []
+    for part in route.replace(",", ";").split(";"):
+        v = part.strip().lower()
+        v = aliases.get(v, v)
+        if v in wanted and v not in out:
+            out.append(v)
+    return out
+
+
+def load_osm_relations(src: dict, settings: Settings, bbox) -> dict:
+    """type=route relations whose route tag includes one of src.routes, any network tag.
+
+    Every route relation is read (multi-use values like "hiking;mtb" do not pass pyrosm's
+    exact-value filter) and the route values are matched here. The whole extract is
+    scanned (a few seconds) and then filtered to the area, because pyrosm's bbox mode
+    returns relations crossing the edge with incomplete geometry.
     """
     from pyrosm import OSM
 
     if not settings.pbf_path.exists():
         raise RuntimeError(f"{settings.pbf_path.name} not downloaded yet (run make build)")
+    wanted = [str(r).lower() for r in src.get("routes", ["bicycle", "mtb"])]
+    aliases = src.get("route_aliases") or {}
+    # e.g. {state: [proposed]}: a planned greenway is not a route anyone can ride yet
+    exclude = {k: {str(v).lower() for v in vals} for k, vals in (src.get("exclude") or {}).items()}
     osm = OSM(str(settings.pbf_path))
     gdf = osm.get_data_by_custom_criteria(
-        custom_filter={"route": list(src.get("routes", ["bicycle", "mtb"]))},
+        custom_filter={"route": True},
         filter_type="keep",
         keep_nodes=False,
         keep_ways=False,
@@ -265,8 +310,12 @@ def load_osm_relations(src: dict, settings: Settings, bbox) -> dict:
     if gdf is None or gdf.empty:
         return {"type": "FeatureCollection", "features": feats}
     area = box(*bbox)
-    no_geom = 0
+    no_geom = matched = excluded = 0
     for rec in gdf.to_dict("records"):
+        uses = bike_route_values(rec.get("route"), wanted, aliases)
+        if not uses:
+            continue
+        matched += 1
         geom = rec.get("geometry")
         if geom is None or geom.is_empty:
             no_geom += 1
@@ -287,12 +336,13 @@ def load_osm_relations(src: dict, settings: Settings, bbox) -> dict:
                 v = tags.get(k)
             return v if isinstance(v, str) and v.strip() else None
 
+        if any((tag(k) or "").strip().lower() in vals for k, vals in exclude.items()):
+            excluded += 1
+            continue
         name = tag("name")
         if not name:
             ends = " to ".join(x for x in (tag("from"), tag("to")) if x)
-            name = (
-                ends or f"Unnamed {tag('route') or 'bike'} route ({tag('network') or 'no network'})"
-            )
+            name = ends or f"Unnamed {'/'.join(uses)} route ({tag('network') or 'no network'})"
         feats.append(
             {
                 "type": "Feature",
@@ -302,14 +352,17 @@ def load_osm_relations(src: dict, settings: Settings, bbox) -> dict:
                     "name": name,
                     "ref": tag("ref"),
                     "network": tag("network"),
-                    "route": tag("route"),
+                    "route": "/".join(uses),
+                    "route_tag": tag("route"),
                     "url": f"https://www.openstreetmap.org/relation/{int(rec['id'])}",
                 },
             }
         )
     if no_geom:
         log.info("%s: %d relations without buildable geometry skipped", src["id"], no_geom)
-    log.info("%s: %d of %d relations reach the area", src["id"], len(feats), len(gdf))
+    if excluded:
+        log.info("%s: %d relations in the area excluded by tag", src["id"], excluded)
+    log.info("%s: %d of %d bike/mtb relations reach the area", src["id"], len(feats), matched)
     return {"type": "FeatureCollection", "features": feats}
 
 
@@ -337,7 +390,10 @@ def _map_flag(spec: dict | None, props: dict, null_values: set[str]) -> str | No
     """Map a raw flag value through spec {"field", "map"}; None when the source has no field.
 
     A missing value (null / null_values) is "unverified"; an unmapped value also counts as
-    unverified rather than guessing yes/no.
+    unverified rather than guessing yes/no. spec["no_only_if"] = {"field", "values"} keeps a
+    mapped "no" only on rows where that field has one of the values (e.g. NJSP's "No" means
+    "not designated", which is a ban only on state land, where the park rules apply);
+    elsewhere it becomes unverified.
     """
     if not spec:
         return None
@@ -345,15 +401,31 @@ def _map_flag(spec: dict | None, props: dict, null_values: set[str]) -> str | No
     if raw is None:
         return "unverified"
     table = {str(k): v for k, v in (spec.get("map") or {}).items()}
-    return table.get(str(raw), "unverified")
+    use = table.get(str(raw), "unverified")
+    cond = spec.get("no_only_if")
+    if use == "no" and cond:
+        got = _clean(props.get(cond["field"]), null_values)
+        if got is None or str(got).lower() not in {str(x).lower() for x in cond["values"]}:
+            use = "unverified"
+    return use
 
 
 def map_bike_use(fields: dict, props: dict, null_values: set[str], default: str) -> dict:
-    """{"bike_use", "mtb"} from a source's field mapping (see config/layers.yaml)."""
+    """{"bike_use", "mtb"} from a source's field mapping (see config/layers.yaml).
+
+    The general bike flag decides; a mountain-bike "yes" overrides it (MTB-only park trails
+    are rideable), and the MTB flag is used on its own only when there is no general flag.
+    So BIKING=N with MOUNTAIN_BIKING=U stays "no", and BIKING=U with MOUNTAIN_BIKING=N stays
+    "unverified" (no mountain bikes says nothing about bikes in general).
+    """
     bike = _map_flag(fields.get("bike"), props, null_values)
     mtb = _map_flag(fields.get("mtb"), props, null_values)
-    candidates = [x for x in (bike, mtb) if x is not None]
-    use = max(candidates, key=lambda x: _PERMISSIVE.get(x, 1)) if candidates else default
+    if mtb == "yes":
+        use = "yes"
+    elif bike is not None:
+        use = bike
+    else:
+        use = mtb or default
     rule = fields.get("restricted")
     if rule:
         raw = _clean(props.get(rule["field"]), null_values)
@@ -472,10 +544,15 @@ def normalize(
         }
         if full_m is not None:
             props["full_length_m"] = round(float(full_m), 1)
-        for extra in ("ref", "network", "route", "description"):
+        for extra in ("ref", "network", "route", "route_tag", "description"):
             if p.get(extra) and src["fetch"] != "arcgis":
                 props[extra] = p[extra]
         apply_overrides(props, overrides)
+        # e.g. NJSP "no": the state park rule that makes a non-bike trail foot-only (after the
+        # overrides, so a trail an override re-classes does not keep the wrong note)
+        by_use = (src.get("notes_by_bike_use") or {}).get(props["bike_use"])
+        if by_use and not props["note"]:
+            props["note"] = by_use
         out.append(LayerFeature(props, geom, geom_m, int(src.get("priority", 100))))
     return out
 
@@ -487,7 +564,10 @@ def dedupe(
     """Drop lower-priority features lying >= min_inside of their length inside a buffer_m
     buffer (metric CRS) of strictly higher-priority features of the same kind.
 
-    Sources at the same priority never dedupe each other. Returns (kept, per-source stats).
+    Sources at the same priority never dedupe each other. When a dropped feature states a
+    different bike_use (yes / no / restricted) than the kept feature it overlaps most, that
+    is recorded on the kept one as bike_use_conflicts [{"source", "bike_use", "name"}], so
+    the card can show that another source disagrees. Returns (kept, per-source stats).
     """
     stats: dict[str, dict[str, int]] = {}
     kept: list[LayerFeature] = []
@@ -500,19 +580,34 @@ def dedupe(
             tree = STRtree(buffers) if buffers else None
             for f in level:
                 st = stats.setdefault(f.props["source"], {"kept": 0, "dropped": 0})
-                inside = 0.0
+                inside, idx = 0.0, []
                 if tree is not None and f.geom_m.length > 0:
                     idx = tree.query(f.geom_m)
                     if len(idx):
                         cover = shapely.union_all([buffers[j] for j in idx])
                         inside = f.geom_m.intersection(cover).length / f.geom_m.length
-                if inside >= min_inside:
+                if len(idx) and inside >= min_inside:
                     st["dropped"] += 1
+                    _note_conflict(f, [accepted[j] for j in idx], [buffers[j] for j in idx])
                 else:
                     st["kept"] += 1
                     accepted.append(f)
         kept.extend(accepted)
     return kept, stats
+
+
+def _note_conflict(dropped: LayerFeature, cands: list[LayerFeature], bufs: list) -> None:
+    use = dropped.props.get("bike_use")
+    if use not in _STATED:
+        return
+    overlap = [dropped.geom_m.intersection(b).length for b in bufs]
+    keep = cands[int(np.argmax(overlap))]
+    if keep.props.get("bike_use") == use:
+        return
+    conflicts = keep.props.setdefault("bike_use_conflicts", [])
+    entry = {"source": dropped.props["source"], "bike_use": use, "name": dropped.props.get("name")}
+    if not any(c["source"] == entry["source"] and c["bike_use"] == use for c in conflicts):
+        conflicts.append(entry)
 
 
 # ---------- build ----------

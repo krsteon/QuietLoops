@@ -22,6 +22,9 @@ dedupe:
 #   unverified  the source does not say (NJDEP 'U', USGS null); NOT the same as "no"
 #   no          the source says no bicycles
 #   restricted  permit-only / employee-only / private land (from the source or overrides)
+# notes_by_bike_use (per source, optional): a card note for features with that bike_use
+# When dedupe drops a copy that states a different bike_use, the kept feature lists it in
+# bike_use_conflicts and the card shows "<source> lists ...".
 overrides_file: layer_overrides.yaml
 
 sources:
@@ -64,8 +67,19 @@ sources:
       park: park_name
       surface: trail_surf_prim
       url: park_website
-      # Yes = biking trail; "No" in this layer means the trail is not marked for bikes
-      bike: {field: biking_trl, map: {"Yes": "yes", "No": "no"}}
+      # Yes = designated bike trail; No = not designated for bikes. "No" is a stated value
+      # (this layer writes "Unk" for unknowns in its other activity fields), and on State
+      # Park Service land a trail not designated for bikes is closed to them: bicycles are
+      # allowed on park roads and "routes or paths designated for such use" (N.J.A.C.
+      # 7:2-2.25(a)) and hiking trails are foot-only unless posted multi-use (7:2-12.2(a)).
+      # So "No" -> no on state land; on the county / private / non-profit trails this layer
+      # also carries those rules do not apply and "No" -> unverified (DECISIONS 50).
+      bike:
+        field: biking_trl
+        map: {"Yes": "yes", "No": "no"}
+        no_only_if: {field: ownership, values: [State]}
+    notes_by_bike_use:
+      "no": "Not designated for bikes. On state park land bicycles are limited to park roads and designated or posted multi-use trails (N.J.A.C. 7:2-2.25, 7:2-12.2)."
 
   - id: njdep
     label: NJDEP Statewide Trails
@@ -115,8 +129,14 @@ sources:
     label: OpenStreetMap bike routes
     kind: designated_route
     fetch: osm_relations
-    # every type=route relation with route in this list, whatever its network tag
+    # every type=route relation whose route tag includes one of these, whatever its network
+    # tag; shared trails are tagged with several uses (route=hiking;mtb, hiking;horse;bicycle)
     routes: [bicycle, mtb]
+    # non-standard spellings seen in the NJ extract (route=hiking;horse;biking)
+    route_aliases: {biking: bicycle, bike: bicycle}
+    # relations with any of these tag values are left out (the Essex-Hudson Greenway is
+    # mapped as a state=proposed bicycle route: planned, not open)
+    exclude: {state: [proposed]}
     default_bike_use: "yes"   # a signed / mapped bike route
     priority: 10
     enabled: true
@@ -128,17 +148,40 @@ sources:
     kind: tour
     fetch: njdot_kml
     # www.nj.gov works; dot.nj.gov answers 403
-    url: https://www.nj.gov/transportation/commuter/bike/application3/kml/{tour}.kml
-    page_url: https://www.nj.gov/transportation/commuter/bike/application3/html/{tour}.html
-    # tour guide files from https://www.nj.gov/transportation/commuter/bike/tours.shtm
-    # (north Jersey ones; tours that do not reach the browse area are dropped after parsing)
+    url: https://www.nj.gov/transportation/commuter/bike/application3/kml/{kml}.kml
+    page_url: https://www.nj.gov/transportation/commuter/bike/application3/html/{page}.html
+    # Every tour guide with a KML, from the list at application3/html/state.html (linked
+    # from tours.shtm), checked 2026-10. A tour is "Name" when the guide page and KML share
+    # the name, else {page, kml}. Tours that do not reach the browse area are dropped after
+    # parsing (today only Campgaw, Greenwood Lake and Washington Rock reach it). No KML,
+    # PDF only: HighPointtoCapeMay, EastCoastGreenway (the High Point to Cape May route is
+    # in OSM, source osm_routes).
     tours:
-      - GreenwoodLakeLoop
-      - CampgawCaper
-      - GreatSwampRide
-      - WashingtonRockRollTour
-      - OldMineRoadRide
       - AllamuchyAllegoryRide
+      - BayshoreByways
+      - {page: BrickSandyHook, kml: bricksandyhook}
+      - BurlingtonCountyBikeways
+      - CampgawCaper
+      - {page: CapeMaySomersPoint, kml: capemaysomerspoint}
+      - ColumbiaTrail
+      - CumberlandSalemRevolution
+      - DRCanalTowpathRide
+      - DoubleTrouble
+      - {page: GloucesterCounty, kml: GloucesterCountyCountryTour}
+      - GreatSwampRide
+      - GreenwoodLakeLoop
+      - {page: JerseyCityHoboken, kml: JerseyCitytoHobokenWaterfrontTour}
+      - LastCoveredBridgeRide
+      - OldMineRoadRide
+      - PineBarrensRiverRamble
+      - RoundValleyRoundabout
+      - {page: SomersPointTuckerton, kml: somerspointtuckerton}
+      - TheBattleofMonmouthRide
+      - TheCapeMayShorelineRide
+      - TheNorthShoreandMore
+      - ThreeEasyScenicRiverRides
+      - {page: TuckertonBrick, kml: tuckertonbrick}
+      - WashingtonRockRollTour
     default_bike_use: "yes"   # on-road touring routes
     priority: 10
     enabled: true

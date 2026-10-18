@@ -112,7 +112,10 @@ def test_arcgis_error_payload_raises():
         ({"BIKING": "N", "MOUNTAIN_BIKING": "N"}, "no", "no"),
         # 'U' is "the agency did not say": unverified, never "no"
         ({"BIKING": "U", "MOUNTAIN_BIKING": "U"}, "unverified", "unverified"),
-        ({"BIKING": "N", "MOUNTAIN_BIKING": "U"}, "unverified", "unverified"),
+        # an explicit general "no" is not undone by an unknown MTB flag
+        ({"BIKING": "N", "MOUNTAIN_BIKING": "U"}, "no", "unverified"),
+        # "no mountain bikes" says nothing about bikes in general
+        ({"BIKING": "U", "MOUNTAIN_BIKING": "N"}, "unverified", "no"),
         # mountain-bike-only trails still count as rideable
         ({"BIKING": "N", "MOUNTAIN_BIKING": "Y"}, "yes", "yes"),
         ({"BIKING": None, "MOUNTAIN_BIKING": "Unknown"}, "unverified", "unverified"),
@@ -221,6 +224,187 @@ def test_dedupe_in_metric_crs():
     assert kept_src == ["mcpc", "osm", "same_prio", "usgs"]
     assert stats["njdep"] == {"kept": 0, "dropped": 1}
     assert stats["usgs"] == {"kept": 1, "dropped": 0}
+
+
+def test_dedupe_records_bike_use_conflict():
+    # NJSP says "no" (priority 20), the NJDEP copy of the same trail says "yes" (30): the
+    # NJSP line is kept and carries the disagreement instead of silently losing it
+    base = [(-74.34, 41.0), (-74.33, 41.0)]
+    near = [(x, y + 5 * DLAT_PER_M) for x, y in base]
+    sp = _feat("njsp", 20, base)
+    sp.props.update(bike_use="no", name="Monks Trail")
+    dep = _feat("njdep", 30, near)
+    dep.props.update(bike_use="yes", name="Monks Trail")
+    dep_u = _feat("usgs", 40, near)
+    dep_u.props.update(bike_use="unverified", name="Monks")  # says nothing: not a conflict
+    same = _feat("other", 40, near)
+    same.props.update(bike_use="no", name="Monks")  # agrees: not a conflict
+    kept, stats = dedupe([sp, dep, dep_u, same], 15, 0.8)
+    assert [f.props["source"] for f in kept] == ["njsp"]
+    assert kept[0].props["bike_use_conflicts"] == [
+        {"source": "njdep", "bike_use": "yes", "name": "Monks Trail"}
+    ]
+    assert stats["njdep"]["dropped"] == 1
+
+
+def test_notes_by_bike_use():
+    to_m = Transformer.from_crs("EPSG:4326", "EPSG:32618", always_xy=True)
+    src = {
+        "id": "sp",
+        "kind": "trail",
+        "fetch": "arcgis",
+        "fields": {"bike": {"field": "b", "map": {"Yes": "yes", "No": "no"}}},
+        "notes_by_bike_use": {"no": "foot only"},
+    }
+    fc = {
+        "features": [
+            line_feature(-74.34, 41.0, -74.33, 41.0, b="No"),
+            line_feature(-74.34, 41.01, -74.33, 41.01, b="Yes"),
+        ]
+    }
+    got = layers.normalize(src, fc, (-74.5, 40.9, -74.1, 41.1), to_m, NULLS, [])
+    assert [(f.props["bike_use"], f.props["note"]) for f in got] == [
+        ("no", "foot only"),
+        ("yes", None),
+    ]
+
+
+def test_repo_njsp_no_is_a_ban_only_on_state_land(settings):
+    # NJSP biking_trl "No" = not designated; that closes the trail to bikes only where the
+    # State Park Service rules apply, and the card says why instead of a bare "No bikes"
+    cfg = layers.load_layers_config(settings.root)
+    src = next(s for s in cfg["sources"] if s["id"] == "njsp")
+    nulls = {str(x) for x in cfg["null_values"]}
+    to_m = Transformer.from_crs("EPSG:4326", "EPSG:32618", always_xy=True)
+    rows = [
+        ("Yes", "State"),
+        ("No", "State"),
+        ("No", "County"),
+        ("No", "Non Profit"),
+        ("No", None),
+        ("Yes", "County"),
+    ]
+    fc = {
+        "features": [
+            line_feature(
+                -74.34, 41.0 + i * 0.001, -74.33, 41.0 + i * 0.001, biking_trl=b, ownership=o
+            )
+            for i, (b, o) in enumerate(rows)
+        ]
+    }
+    got = layers.normalize(src, fc, (-74.5, 40.9, -74.1, 41.1), to_m, nulls, [])
+    uses = [f.props["bike_use"] for f in got]
+    assert uses == ["yes", "no", "unverified", "unverified", "unverified", "yes"]
+    assert "N.J.A.C." in got[1].props["note"]
+    assert all(f.props["note"] is None for i, f in enumerate(got) if i != 1)
+
+
+def test_no_only_if_keeps_yes_everywhere():
+    spec = {
+        "field": "b",
+        "map": {"Y": "yes", "N": "no"},
+        "no_only_if": {"field": "own", "values": ["state"]},
+    }
+    flag = layers._map_flag
+    assert flag(spec, {"b": "N", "own": "State"}, NULLS) == "no"  # case-insensitive
+    assert flag(spec, {"b": "N", "own": "Private"}, NULLS) == "unverified"
+    assert flag(spec, {"b": "Y", "own": "Private"}, NULLS) == "yes"
+
+
+@pytest.mark.parametrize(
+    "tag,want",
+    [
+        ("bicycle", ["bicycle"]),
+        ("mtb", ["mtb"]),
+        # shared trails carry several uses in one route tag; these were all missed before
+        ("hiking;mtb", ["mtb"]),
+        ("hiking;horse;bicycle", ["bicycle"]),
+        ("hiking;bicycle,horse", ["bicycle"]),
+        ("mtb;hiking;bicycle", ["mtb", "bicycle"]),
+        ("hiking;horse;biking", ["bicycle"]),  # alias
+        ("hiking;horse", []),
+        ("bus", []),
+        (None, []),
+    ],
+)
+def test_bike_route_values(tag, want):
+    aliases = {"biking": "bicycle", "bike": "bicycle"}
+    assert layers.bike_route_values(tag, ["bicycle", "mtb"], aliases) == want
+
+
+def test_osm_relations_multi_use_and_excluded(settings, tmp_path, monkeypatch):
+    # pyrosm is replaced by a stub: no PBF parsing, only the matching / clipping / exclusion
+    import pyrosm
+
+    line = LineString([(-74.34, 41.0), (-74.33, 41.0)])
+    rows = [
+        {"id": 1, "route": "hiking;horse;bicycle", "tags": '{"name": "Laurel Pond Trail"}'},
+        {"id": 2, "route": "hiking;mtb", "name": "Anomaly Trail", "tags": None},
+        {"id": 3, "route": "hiking", "name": "Foot only", "tags": None},
+        {"id": 4, "route": "bicycle", "name": "Planned", "tags": '{"state": "proposed"}'},
+        {"id": 5, "route": "bicycle", "name": "Far", "tags": None},
+    ]
+    for r in rows:
+        r["geometry"] = line if r["id"] != 5 else LineString([(-80, 35), (-79.9, 35)])
+
+    class FakeGdf:
+        empty = False
+
+        def to_dict(self, orient):
+            return rows
+
+    class FakeOSM:
+        def __init__(self, path):
+            pass
+
+        def get_data_by_custom_criteria(self, custom_filter, **kw):
+            assert custom_filter == {"route": True}  # exact values would miss "hiking;mtb"
+            return FakeGdf()
+
+    monkeypatch.setattr(pyrosm, "OSM", FakeOSM)
+    s = dataclasses.replace(settings, raw_dir=tmp_path, pbf_file="x.osm.pbf")
+    s.pbf_path.write_bytes(b"")
+    src = {"id": "osm", "routes": ["bicycle", "mtb"], "exclude": {"state": ["proposed"]}}
+    fc = layers.load_osm_relations(src, s, (-74.5, 40.9, -74.1, 41.1))
+    got = [
+        (p["source_id"], p["name"], p["route"]) for p in (f["properties"] for f in fc["features"])
+    ]
+    assert got == [("r1", "Laurel Pond Trail", "bicycle"), ("r2", "Anomaly Trail", "mtb")]
+
+
+def test_njdot_page_and_kml_names_can_differ(settings, tmp_path):
+    s = dataclasses.replace(settings, root=tmp_path, raw_dir=tmp_path / "raw")
+    src = {
+        "id": "tours",
+        "url": "https://example.test/kml/{kml}.kml",
+        "page_url": "https://example.test/html/{page}.html",
+        "tours": ["Same", {"page": "BrickSandyHook", "kml": "bricksandyhook"}],
+    }
+    f = FakeFetcher(
+        kml={
+            "https://example.test/kml/Same.kml": KML.encode(),
+            "https://example.test/kml/bricksandyhook.kml": KML.encode(),
+        }
+    )
+    fc = layers.load_njdot_source(src, s, (-75, 40, -74, 42), f, refresh=False)
+    got = {p["source_id"]: p["url"] for p in (x["properties"] for x in fc["features"])}
+    assert got == {
+        "Same": "https://example.test/html/Same.html",
+        "BrickSandyHook": "https://example.test/html/BrickSandyHook.html",
+    }
+    assert (s.layers_raw_dir / "tours" / "bricksandyhook.kml").exists()
+
+
+def test_repo_njdot_tours_cover_the_index(settings):
+    # every tour with a KML on NJDOT's list (application3/html/state.html, 2026-10): 25 of 27
+    cfg = layers.load_layers_config(settings.root)
+    src = next(s for s in cfg["sources"] if s["id"] == "njdot_tours")
+    pages = [t["page"] if isinstance(t, dict) else t for t in src["tours"]]
+    assert len(pages) == len(set(pages)) == 25
+    assert {"GreatSwampRide", "CampgawCaper", "TheNorthShoreandMore", "JerseyCityHoboken"} <= set(
+        pages
+    )
+    assert "{kml}" in src["url"] and "{page}" in src["page_url"]
 
 
 def test_dedupe_partial_overlap_is_kept():
@@ -390,6 +574,28 @@ def test_refresh_redownloads(tmp_settings):
     f2 = FakeFetcher(pages={ARC_URL + "/query": _arc_pages(s)})
     assert build_layers(s, fetcher=f2)["sources"]["arc"]["kept"] == 1  # cache wins
     assert build_layers(s, fetcher=f2, refresh=True)["sources"]["arc"]["kept"] == 3
+
+
+def test_failed_refresh_keeps_cached_data(tmp_settings):
+    # `make layers REFRESH=1` during an outage must not wipe the browse layers
+    s = tmp_settings
+    lat, lon = s.home_lat, s.home_lon
+    kml = KML.replace("-74.348122,41.152210", f"{lon},{lat}").replace(
+        "-74.351334,41.153439", f"{lon - 0.01},{lat + 0.005}"
+    )
+    good = FakeFetcher(
+        pages={ARC_URL + "/query": _arc_pages(s)},
+        kml={KML_URL.format(tour="Loop"): kml.encode()},
+    )
+    first = build_layers(s, fetcher=good)["sources"]
+    assert first["arc"]["kept"] == 3 and first["tours"]["kept"] == 1
+    again = build_layers(s, fetcher=FakeFetcher(fail=True), refresh=True)["sources"]
+    assert again["arc"]["kept"] == 3 and again["arc"]["status"] == "ok"
+    assert again["tours"]["kept"] == 1
+    fc = json.loads(s.layers_geojson_path.read_text("utf-8"))
+    assert len([f for f in fc["features"] if f["properties"]["source"] == "arc"]) == 3
+    # with no cache a failed fetch still skips the source (and never fails the build)
+    assert again["down"]["status"].startswith("skipped")
 
 
 # ---------- API ----------

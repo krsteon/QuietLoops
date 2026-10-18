@@ -101,7 +101,7 @@ Judgment calls made during the unattended build, newest at the bottom.
     for the 15-mile area: MCPC 1870, NJSP 696 (5 dropped), NJDEP 922 (1768 dropped), USGS 546
     (3502 dropped), OSM routes 11, NJDOT tours 3.
 26. **bike_use** = the more permissive of a source's general-bike and mountain-bike flags
-    (yes > unverified > no), so MTB-only park trails show as "bikes allowed (incl. mountain
+    (yes > unverified > no; superseded by 51: the general flag decides, MTB "yes" wins), so MTB-only park trails show as "bikes allowed (incl. mountain
     bikes)". NJDEP `U`, USGS null and any unmapped raw value become **unverified, never
     "no"** (filtering to Y would drop real paths). MCPC `Access` restricted/employee/private
     -> restricted. NJDEP has 33 segments in the "Pequannock Watershed" (City of Newark
@@ -115,8 +115,8 @@ Judgment calls made during the unattended build, newest at the bottom.
     with incomplete geometry; no new dependency. Every `type=route` relation with
     `route=bicycle|mtb` is kept whatever its network: 11 reach the 15-mile area (318 in NJ).
     Waymarked Trails lists more because it also shows New York and super-routes, which the
-    NJ extract cannot build.
-28. **NJDOT tours**: six north-Jersey touring-guide KMLs are listed in the config (fetched from
+    NJ extract cannot build. (Corrected in 53: most of the gap was multi-use route tags.)
+28. **NJDOT tours** (all 25 KMLs since 54): six north-Jersey touring-guide KMLs are listed in the config (fetched from
     `www.nj.gov`; `dot.nj.gov` answers 403) and cached individually; three reach the area
     (Campgaw Caper, Greenwood Lake Loop, Washington Rock and Roll). Their note says they were
     mapped c. 2009-2014. A response that is not XML is never cached.
@@ -271,3 +271,51 @@ Review fixes for the route library / explain round:
 49. **`src/quietloops.egg-info/` is no longer tracked**: it is written by `pip install -e .`
     (PKG-INFO, SOURCES.txt...) and was committed by mistake, so every reinstall showed up as a
     change. `git rm --cached` plus `*.egg-info/` in .gitignore; the files stay on disk.
+50. **NJ State Park Service `biking_trl = "No"` stays "no bikes", but only on state land, and
+    says why** (review finding: the old config comment called it "not marked for bikes",
+    which DECISIONS 26 would map to unverified). The layer only uses Yes/No in this field
+    while it writes "Unk" for unknowns in its other activity fields, so "No" is a stated
+    value; and on State Park Service land a trail not designated for bikes is closed to them:
+    N.J.A.C. 7:2-2.25(a) allows bicycles on park roads and "routes or paths designated for
+    such use", 7:2-12.2(a) limits hiking trails to foot travel "except for posted multi-use
+    trails" (checked in the NJ State Park Police courtesy copy of N.J.A.C. 7:2). The card
+    note says so (`notes_by_bike_use`, applied after overrides). The layer also carries 31
+    "No" trails on county, private, non-profit or municipal land (Ramapo Valley County
+    Reservation, Camp Yaw Paw, Wanaque water supply...), where those rules do not apply; a
+    new per-flag `no_only_if: {field: ownership, values: [State]}` makes them unverified.
+    NJSP after the rebuild: 386 yes, 279 no, 31 unverified.
+51. **General bike flag decides; MTB "yes" overrides; the MTB flag alone only when there is
+    no general flag**: BIKING=N with MOUNTAIN_BIKING=U was upgraded to "unverified" by the
+    old "most permissive" rule; it is "no" now, and BIKING=U + MTB=N stays unverified ("no
+    mountain bikes" says nothing about bikes). **Dedupe disagreements are kept**: when a
+    dropped duplicate states a different yes / no / restricted than the feature it mostly
+    overlaps, the kept feature gets `bike_use_conflicts` and the card shows "Sources
+    disagree: NJDEP Statewide Trails lists it as "bikes allowed"" (173 features today, e.g.
+    NJSP no vs USGS yes on 30 trails). The priority order still decides the colour.
+52. **A refresh that fails keeps the cache**: `make layers REFRESH=1` during an outage used
+    to rewrite layers.geojson without the ArcGIS source (and skip the NJDOT tour) although the
+    cached copy existed. Now a failed download (ArcGIS or one tour KML) logs a warning and
+    uses the cached file; it is an error only when there is no cache, and then the source is
+    skipped as before. An ArcGIS refresh without any fetcher (offline) also reads the cache.
+53. **OSM route relations: match every value of a multi-use `route` tag**. Compared with
+    Waymarked Trails `list/by_area` for the same box (EPSG:3857, cycling + mtb: 33
+    relations) the extractor found 11. The cause was not New York: 23 of the 24 missing ones
+    are in the NJ extract but tagged `route=hiking;mtb`, `hiking;horse;bicycle` (Ringwood
+    Ramapo Trail, the Wawayanda / Black Eagle / Old Coal trail set...), which pyrosm's
+    exact-value filter skipped. Now every `route=*` relation is read (4085, still ~3 s) and
+    the values are split on ";" and ",". Aliases `biking`/`bike` -> bicycle (config) add 9
+    Wawayanda-area trails Waymarked does not show. `exclude: {state: [proposed]}` drops the
+    Essex-Hudson Greenway (a planned, not open, route). Result: 36 relations; every NJ
+    relation Waymarked lists is included. Still missing, by design: 6 New York relations in
+    Sterling Forest (Sterling Lake / Sterling Valley loops, Hutchinson, Lakeville, Munsee
+    Eagle, Red Back) that the NJ extract does not contain, and the 9/11 National Memorial
+    Trail super-route, whose NJ child relation (thru route) is included.
+54. **NJDOT tours: every tour with a KML**. The index (tours.shtm -> application3/html/
+    state.html) lists 27 tours; 25 have a KML, 6 of them under a name that differs from the
+    guide page (e.g. BrickSandyHook.html -> bricksandyhook.kml, GloucesterCounty ->
+    GloucesterCountyCountryTour, JerseyCityHoboken -> JerseyCitytoHobokenWaterfrontTour), so a
+    tour entry can be `{page, kml}`; HighPointtoCapeMay and EastCoastGreenway are PDF only
+    (both 404 as KML; High Point to Cape May is in OSM). All 25 are listed and cached; the
+    area clip keeps the same 3, because the others lie outside home +- 15 mi: Great Swamp
+    Ride ends at 40.746 N, 2 mi south of the box (40.778 N); Old Mine Road and Allamuchy are
+    west of -74.68. The low count was the radius, not the parser.
